@@ -20,6 +20,7 @@
     logsHaveNewData,
   } from "../lib/dataProcessing.js";
   import { buildColorMap } from "../lib/stores.js";
+  import { isPositiveNumber } from "../lib/vega.js";
   import {
     AUTO_PANELS_PER_ROW,
     getPlotColumns,
@@ -187,6 +188,7 @@
         smoothing,
         "time",
         logScaleX,
+        logScaleY,
       );
       if (!result) continue;
       nextXColumn = result.xColumn;
@@ -356,6 +358,7 @@
   $effect(() => {
     smoothing;
     logScaleX;
+    logScaleY;
     if (hasLoaded) {
       processFromCache();
     }
@@ -496,15 +499,12 @@
       }
     }
 
+    // Filter non-positive values before downsampling so per-bin min picks
+    // positive extrema rather than <=0 rows that prepareYScale would later drop.
     const filterPositive =
-      logY &&
-      relevant.some(
-        (row) => typeof row.value === "number" && Number.isFinite(row.value) && row.value > 0,
-      );
+      logY && relevant.some((row) => isPositiveNumber(row.value));
     if (filterPositive) {
-      relevant = relevant.filter(
-        (row) => typeof row.value === "number" && Number.isFinite(row.value) && row.value > 0,
-      );
+      relevant = relevant.filter((row) => isPositiveNumber(row.value));
     }
 
     if (xLim) {
@@ -529,14 +529,14 @@
       relevant = filtered;
     }
 
-    const extentRows = filterPositive
-      ? relevant
-      : relevant.filter((row) => row.data_type === "original" || !row.data_type);
+    const originals = relevant.filter(
+      (row) => row.data_type === "original" || !row.data_type,
+    );
     let yExtent = undefined;
-    if (extentRows.length > 0) {
+    if (originals.length > 0) {
       let yMin = Infinity;
       let yMax = -Infinity;
-      for (const row of extentRows) {
+      for (const row of originals) {
         if (row.value < yMin) yMin = row.value;
         if (row.value > yMax) yMax = row.value;
       }

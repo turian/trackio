@@ -1,3 +1,5 @@
+import { isPositiveNumber } from "./vega.js";
+
 const RESERVED_KEYS = [
   "project",
   "run",
@@ -13,6 +15,7 @@ export function processRunData(
   smoothingGranularity,
   xAxis,
   logScaleX,
+  logScaleY = false,
 ) {
   if (!logs || logs.length === 0) return null;
 
@@ -65,8 +68,12 @@ export function processRunData(
       series_key: runId,
       data_type: "original",
     }));
-    const smoothed = smoothData(rows, yCols, smoothingGranularity).map(
-      (r) => ({
+    const smoothed = smoothData(
+      rows,
+      yCols,
+      smoothingGranularity,
+      logScaleY,
+    ).map((r) => ({
         ...r,
         run: runName,
         run_id: runId,
@@ -89,19 +96,25 @@ export function processRunData(
   };
 }
 
-function smoothData(rows, cols, windowSize) {
+function smoothData(rows, cols, windowSize, logScaleY = false) {
   const w = Math.max(3, Math.min(windowSize, rows.length));
   const half = Math.floor(w / 2);
   const prefixSums = {};
   const prefixCounts = {};
+  const positiveOnlyCols = {};
   cols.forEach((col) => {
+    const positiveOnly =
+      logScaleY && rows.some((row) => isPositiveNumber(row[col]));
+    positiveOnlyCols[col] = positiveOnly;
     const sums = new Float64Array(rows.length + 1);
     const counts = new Uint32Array(rows.length + 1);
     for (let i = 0; i < rows.length; i++) {
       const value = rows[i][col];
-      const isNumeric = value != null && typeof value === "number";
-      sums[i + 1] = sums[i] + (isNumeric ? value : 0);
-      counts[i + 1] = counts[i] + (isNumeric ? 1 : 0);
+      const include = positiveOnly
+        ? isPositiveNumber(value)
+        : value != null && typeof value === "number" && Number.isFinite(value);
+      sums[i + 1] = sums[i] + (include ? value : 0);
+      counts[i + 1] = counts[i] + (include ? 1 : 0);
     }
     prefixSums[col] = sums;
     prefixCounts[col] = counts;
@@ -112,6 +125,7 @@ function smoothData(rows, cols, windowSize) {
     const end = Math.min(rows.length, i + half + 1);
     cols.forEach((col) => {
       if (row[col] == null || typeof row[col] !== "number") return;
+      if (positiveOnlyCols[col] && !isPositiveNumber(row[col])) return;
       const count = prefixCounts[col][end] - prefixCounts[col][start];
       smoothed[col] =
         count > 0
@@ -149,15 +163,12 @@ export function computeMetricPlotData(
   let relevant = masterData.filter(
     (r) => r[metric] != null && r[metric] !== undefined,
   );
+  // Filter non-positive values before downsampling so per-bin min picks
+  // positive extrema rather than <=0 rows that prepareYScale would later drop.
   const filterPositive =
-    logScaleY &&
-    relevant.some(
-      (r) => typeof r[metric] === "number" && Number.isFinite(r[metric]) && r[metric] > 0,
-    );
+    logScaleY && relevant.some((r) => isPositiveNumber(r[metric]));
   if (filterPositive) {
-    relevant = relevant.filter(
-      (r) => typeof r[metric] === "number" && Number.isFinite(r[metric]) && r[metric] > 0,
-    );
+    relevant = relevant.filter((r) => isPositiveNumber(r[metric]));
   }
   if (xLim) {
     const groups = new Map();
@@ -179,14 +190,14 @@ export function computeMetricPlotData(
     }
     relevant = filtered;
   }
-  const extentRows = filterPositive
-    ? relevant
-    : relevant.filter((r) => r.data_type === "original" || !r.data_type);
+  const originals = relevant.filter(
+    (r) => r.data_type === "original" || !r.data_type,
+  );
   let yExtent = undefined;
-  if (extentRows.length > 0) {
+  if (originals.length > 0) {
     let yMin = Infinity;
     let yMax = -Infinity;
-    for (const r of extentRows) {
+    for (const r of originals) {
       const v = r[metric];
       if (v != null) {
         if (v < yMin) yMin = v;

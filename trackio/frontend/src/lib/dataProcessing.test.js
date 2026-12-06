@@ -134,40 +134,94 @@ describe("log-scale y-axis data preparation", () => {
       { step: 1, loss: 1.0 },
       { step: 2, loss: 0.52 },
     ];
-    const { rows } = processRunData(logs, "run-1", 0, "step", false);
+    const { rows } = processRunData(logs, "run-1", 0, "step", false, true);
     expect(rows.map((r) => r.loss)).toEqual([7.0, 1.0, 0.52]);
   });
 
-  test("computeMetricPlotData filters non-positive values when logScaleY is enabled and positive values exist", () => {
+  test("ignores hidden non-positive samples when smoothing in log-Y mode", () => {
     const logs = [
       { step: 0, metric: 0 },
       { step: 1, metric: 100 },
       { step: 2, metric: 0 },
       { step: 3, metric: 100 },
     ];
-    const { rows } = processRunData(logs, "run-1", 3, "step", false);
+    const { rows } = processRunData(logs, "run-1", 3, "step", false, true);
     const { data, yExtent } = computeMetricPlotData(rows, "step", "metric", null, true);
 
     expect(data.every((r) => r.metric > 0)).toBe(true);
-    expect(yExtent[0]).toBeGreaterThan(0);
-    expect(yExtent[1]).toBe(100);
-    // Smoothed values below 100 must remain inside yExtent so they are not clipped.
-    const smoothedMin = Math.min(
-      ...data.filter((r) => r.data_type === "smoothed").map((r) => r.metric),
-    );
-    expect(yExtent[0]).toBeLessThanOrEqual(smoothedMin);
+    const originals = data.filter((r) => r.data_type === "original");
+    const smoothed = data.filter((r) => r.data_type === "smoothed");
+    expect(originals.map((r) => r.metric)).toEqual([100, 100]);
+    expect(smoothed.map((r) => r.metric)).toEqual([100, 100]);
+    expect(yExtent).toEqual([100, 100]);
   });
 
-  test("computeMetricPlotData preserves all-non-positive metrics for linear fallback", () => {
+  test("preserves and smooths all-non-positive metrics for linear fallback", () => {
     const logs = [
       { step: 0, delta: -2.0 },
       { step: 1, delta: -0.5 },
       { step: 2, delta: 0 },
     ];
-    const { rows } = processRunData(logs, "run-1", 0, "step", false);
+    const { rows } = processRunData(logs, "run-1", 3, "step", false, true);
     const { data, yExtent } = computeMetricPlotData(rows, "step", "delta", null, true);
 
-    expect(data.map((r) => r.delta)).toEqual([-2.0, -0.5, 0]);
+    const originals = data.filter((r) => r.data_type === "original");
+    const smoothed = data.filter((r) => r.data_type === "smoothed");
+    expect(originals.map((r) => r.delta)).toEqual([-2.0, -0.5, 0]);
+    expect(smoothed).toHaveLength(3);
+    expect(smoothed[1].delta).toBeCloseTo((-2.0 - 0.5 + 0) / 3);
     expect(yExtent).toEqual([-2.0, 0]);
+  });
+
+  test("bridges positive neighbors when xLim zooms into non-positive values in log-Y mode", () => {
+    const logs = [
+      { step: 0, loss: 2.0 },
+      { step: 1, loss: 0 },
+      { step: 2, loss: 0 },
+      { step: 3, loss: 8.0 },
+    ];
+    const { rows } = processRunData(logs, "run-1", 0, "step", false, true);
+    const { data, yExtent } = computeMetricPlotData(rows, "step", "loss", [1, 2], true);
+
+    expect(data.map((r) => [r.step, r.loss])).toEqual([
+      [0, 2.0],
+      [3, 8.0],
+    ]);
+    expect(yExtent).toEqual([2.0, 8.0]);
+  });
+
+  test("drops an entirely non-positive run when another run has positive values", () => {
+    const runA = processRunData(
+      [
+        { step: 0, loss: -1 },
+        { step: 1, loss: 0 },
+      ],
+      "run-neg",
+      0,
+      "step",
+      false,
+      true,
+    ).rows;
+    const runB = processRunData(
+      [
+        { step: 0, loss: 0.5 },
+        { step: 1, loss: 2.0 },
+      ],
+      "run-pos",
+      0,
+      "step",
+      false,
+      true,
+    ).rows;
+    const { data, yExtent } = computeMetricPlotData(
+      [...runA, ...runB],
+      "step",
+      "loss",
+      null,
+      true,
+    );
+
+    expect(data.map((r) => r.run)).toEqual(["run-pos", "run-pos"]);
+    expect(yExtent).toEqual([0.5, 2.0]);
   });
 });

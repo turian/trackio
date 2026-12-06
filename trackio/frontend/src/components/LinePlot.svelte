@@ -137,7 +137,7 @@
     return undefined;
   }
 
-  function buildSpec() {
+  function buildSpec(preparedY = prepareYScale(data, y, yExtent, logScaleY)) {
     const hasColor =
       colorField && data.length > 0 && Object.hasOwn(data[0], colorField);
     const hasDash =
@@ -151,7 +151,6 @@
       (r) => colorMap[r] || "#999",
     );
 
-    const preparedY = prepareYScale(data, y, yExtent, logScaleY);
     const plotRows = preparedY.data;
     const { originalData, smoothedData, hasSmoothed } = splitData(plotRows);
     lastHasSmoothed = hasSmoothed;
@@ -320,8 +319,9 @@
     };
   }
 
-  function getStructuralKey() {
-    const preparedY = prepareYScale(data, y, yExtent, logScaleY);
+  function getStructuralKey(
+    preparedY = prepareYScale(data, y, yExtent, logScaleY),
+  ) {
     const { originalData } = splitData(preparedY.data);
     const xDomain = computeXDomain(
       originalData.length > 0 ? originalData : preparedY.data,
@@ -338,11 +338,12 @@
     v.change(name, cs);
   }
 
-  function tryIncrementalUpdate() {
+  function tryIncrementalUpdate(
+    preparedY = prepareYScale(data, y, yExtent, logScaleY),
+  ) {
     const view = viewManager.current;
     if (!view) return false;
 
-    const preparedY = prepareYScale(data, y, yExtent, logScaleY);
     const { originalData, smoothedData, hasSmoothed } = splitData(preparedY.data);
 
     if (hasSmoothed !== lastHasSmoothed) return false;
@@ -380,8 +381,9 @@
     }
 
     const target = container;
-    const spec = buildSpec();
-    const structuralKey = getStructuralKey();
+    const preparedY = prepareYScale(data, y, yExtent, logScaleY);
+    const spec = buildSpec(preparedY);
+    const structuralKey = getStructuralKey(preparedY);
 
     try {
       const result = await viewManager.replace(
@@ -428,9 +430,10 @@
       return;
     }
 
-    const structuralKey = getStructuralKey();
+    const preparedY = prepareYScale(data, y, yExtent, logScaleY);
+    const structuralKey = getStructuralKey(preparedY);
     if (viewManager.current && structuralKey === lastStructuralKey) {
-      if (tryIncrementalUpdate()) return;
+      if (tryIncrementalUpdate(preparedY)) return;
     }
 
     await fullRender();

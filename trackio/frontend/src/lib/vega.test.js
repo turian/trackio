@@ -102,6 +102,20 @@ describe("prepareYScale", () => {
     expect(yLabels).toEqual(["0.6", "0.7", "0.8", "0.9"]);
   });
 
+  test("pads a constant positive domain so Vega-Lite renders surrounding ticks", async () => {
+    const { prepared, domain, yLabels } = await renderLogYChart(
+      [100, 100, 100],
+      [100, 100],
+      true,
+    );
+
+    expect(prepared.useLogY).toBe(true);
+    expect(domain[0]).toBeCloseTo(100 / Math.sqrt(10));
+    expect(domain[1]).toBeCloseTo(100 * Math.sqrt(10));
+    expect(yLabels).toContain("100");
+    expect(yLabels.length).toBeGreaterThan(1);
+  });
+
   test("filters non-positive values and clamps domain to positive bounds when log scale is enabled", () => {
     const rows = [
       { step: 0, loss: -1 },

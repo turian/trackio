@@ -84,8 +84,8 @@
       : histogramMetrics,
   );
 
-  function getPlotResult(metric) {
-    return computeMetricPlotData(masterData, xColumn, metric, xLim, logScaleY);
+  function getPlotResult(metric, useLogY = logScaleY) {
+    return computeMetricPlotData(masterData, xColumn, metric, xLim, useLogY);
   }
 
   let autoLayout = $derived(isAutoPanels(panelsPerRow));
@@ -179,7 +179,14 @@
     for (const run of selectedRuns) {
       const logs = rawDataCache.get(run.id ?? run.name);
       if (!logs) continue;
-      const result = processRunData(logs, run, smoothing, xAxis, logScaleX);
+      const result = processRunData(
+        logs,
+        run,
+        smoothing,
+        xAxis,
+        logScaleX,
+        logScaleY,
+      );
       if (result) {
         allRows.push(...result.rows);
         xColumn = result.xColumn;
@@ -331,6 +338,7 @@
     smoothing;
     xAxis;
     logScaleX;
+    logScaleY;
     if (hasLoaded) {
       processFromCache();
     }
@@ -480,10 +488,10 @@
         {#if orderedDirect.length > 0}
           <div class="plot-grid" class:auto={autoLayout} style="--cols: {directCols}">
             {#each orderedDirect as metric, i}
-              {@const plotResult = getPlotResult(metric)}
+              {@const useBar = singlePointMetrics.has(metric)}
+              {@const plotResult = getPlotResult(metric, logScaleY && !useBar)}
               {@const plotData = plotResult.data}
               {@const yExtent = plotResult.yExtent}
-              {@const useBar = singlePointMetrics.has(metric)}
               {@const directTitle = showHeaders ? metric.split("/").slice(1).join("/") || metric : metric}
               {#if plotData.length > 0}
                 {#if useBar}
@@ -536,10 +544,10 @@
             >
               <div class="plot-grid" class:auto={autoLayout} style="--cols: {subCols}">
                 {#each orderedSub as metric, i}
-                  {@const plotResult = getPlotResult(metric)}
+                  {@const useBar = singlePointMetrics.has(metric)}
+                  {@const plotResult = getPlotResult(metric, logScaleY && !useBar)}
                   {@const plotData = plotResult.data}
                   {@const yExtent = plotResult.yExtent}
-                  {@const useBar = singlePointMetrics.has(metric)}
                   {@const subTitle = showHeaders ? metric.split("/").slice(2).join("/") || metric : metric}
                   {#if plotData.length > 0}
                     {#if useBar}

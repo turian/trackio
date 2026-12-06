@@ -45,6 +45,13 @@ export function prepareYScale(data, yField, yExtent, logScaleY) {
     domain = [Math.min(yExtent[0], minVal), Math.max(yExtent[1], maxVal)];
   }
 
+  if (domain[0] === domain[1]) {
+    // Pad a zero-width positive domain by half a decade on each side so
+    // Vega-Lite renders readable surrounding ticks rather than a single tick.
+    const halfDecade = Math.sqrt(10);
+    domain = [domain[0] / halfDecade, domain[1] * halfDecade];
+  }
+
   return {
     useLogY: true,
     data: positiveData,
