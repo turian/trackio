@@ -337,6 +337,23 @@
 
 <svelte:window onkeydown={handleKeydown} />
 
+{#snippet meta(item, extraClass = "", trailingText = "")}
+  <div
+    class={extraClass ? `meta ${extraClass}` : "meta"}
+    title={item.step != null ? `${item._run} — Step ${item.step}` : item._run}
+  >
+    <span class="run-dot" style:background={runColor(item)}></span>
+    {#if item.step != null}
+      <span class="meta-step">Step {item.step}</span>
+      <span class="meta-sep" aria-hidden="true">·</span>
+    {/if}
+    <span class="meta-text">{item._run}</span>
+    {#if trailingText}
+      <span class="image-modal-count">{trailingText}</span>
+    {/if}
+  </div>
+{/snippet}
+
 <div class="media-page">
   {#if loading}
     <LoadingTrackio />
@@ -357,19 +374,6 @@
       {/if}
     </div>
   {:else}
-    {#snippet meta(item)}
-      <div
-        class="meta"
-        title={item.step != null ? `${item._run} — Step ${item.step}` : item._run}
-      >
-        <span class="run-dot" style:background={runColor(item)}></span>
-        {#if item.step != null}
-          <span class="meta-step">Step {item.step}</span>
-          <span class="meta-sep" aria-hidden="true">·</span>
-        {/if}
-        <span class="meta-text">{item._run}</span>
-      </div>
-    {/snippet}
     {#snippet expandButton(onclick, label)}
       <button type="button" class="expand-button" {onclick} title={label} aria-label={label}>
         <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
@@ -742,22 +746,13 @@
         {#if selectedImage.caption}
           <div class="image-modal-caption">{selectedImage.caption}</div>
         {/if}
-        <div
-          class="meta image-modal-meta"
-          title={selectedImage.step != null
-            ? `${selectedImage._run} — Step ${selectedImage.step}`
-            : selectedImage._run}
-        >
-          <span class="run-dot" style:background={runColor(selectedImage)}></span>
-          {#if selectedImage.step != null}
-            <span class="meta-step">Step {selectedImage.step}</span>
-            <span class="meta-sep" aria-hidden="true">·</span>
-          {/if}
-          <span class="meta-text">{selectedImage._run}</span>
-          {#if selectedImageIndex !== null && selectedImageList.length > 1}
-            <span class="image-modal-count">{selectedImageIndex + 1} / {selectedImageList.length}</span>
-          {/if}
-        </div>
+        {@render meta(
+          selectedImage,
+          "image-modal-meta",
+          selectedImageIndex !== null && selectedImageList.length > 1
+            ? `${selectedImageIndex + 1} / ${selectedImageList.length}`
+            : "",
+        )}
       </div>
     </div>
   </div>
@@ -859,7 +854,7 @@
     flex-shrink: 0;
     white-space: nowrap;
     font-weight: 500;
-    color: var(--body-text-color, #4b5563);
+    color: var(--body-text-color, #1f2937);
   }
   .meta-sep {
     flex-shrink: 0;

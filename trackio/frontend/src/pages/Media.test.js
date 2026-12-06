@@ -1,22 +1,11 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { mount, unmount, tick } from "svelte";
 import Media from "./Media.svelte";
-import Object3DCard from "../components/Object3DCard.svelte";
-import Object3DModal from "../components/Object3DModal.svelte";
-import { getLogs, getMediaUrl } from "../lib/api.js";
+import { getLogs } from "../lib/api.js";
 
 vi.mock("../lib/api.js", () => ({
   getLogs: vi.fn(),
   getMediaUrl: vi.fn((path) => `/media/${path}`),
-}));
-
-vi.mock("../lib/object3dViewer.js", () => ({
-  createObject3DViewer: vi.fn(async () => ({
-    dispose: vi.fn(),
-    resetCamera: vi.fn(),
-    setGridVisible: vi.fn(),
-    setAxesVisible: vi.fn(),
-  })),
 }));
 
 const LONG_RUN =
@@ -26,8 +15,7 @@ let component;
 let target;
 
 beforeEach(() => {
-  vi.resetAllMocks();
-  getMediaUrl.mockImplementation((path) => `/media/${path}`);
+  vi.clearAllMocks();
   vi.stubGlobal("fetch", vi.fn(() => Promise.reject(new Error("offline"))));
   target = document.createElement("div");
   document.body.appendChild(target);
@@ -109,43 +97,73 @@ describe("media step metadata ordering", () => {
     expect(modalMeta.getAttribute("title")).toBe(`${LONG_RUN} — Step 0`);
   });
 
-  it("renders Step before long run names in Object3DCard and Object3DModal", async () => {
-    const item = {
-      key: "mesh/sample",
-      step: 500,
-      _run: LONG_RUN,
-      format: "glb",
-      kind: "mesh",
-      file_path: "sample.glb",
-    };
+  it("omits Step and separator when step is null and renders run-only title", async () => {
+    getLogs.mockResolvedValue([
+      {
+        "spec/no_step": {
+          _type: "trackio.image",
+          file_path: "no_step.png",
+          step: null,
+        },
+      },
+    ]);
 
-    component = mount(Object3DCard, {
+    const run = { id: "run-1", name: LONG_RUN };
+    component = mount(Media, {
       target,
-      props: { item, color: "#f97316" },
+      props: {
+        project: "audio-factors",
+        selectedRuns: [run],
+        allRuns: [run],
+      },
     });
+
+    await vi.waitFor(() => {
+      expect(target.querySelectorAll(".gallery-item .meta")).toHaveLength(1);
+    });
+
+    const meta = target.querySelector(".gallery-item .meta");
+    expect(meta.querySelector(".meta-step")).toBeNull();
+    expect(meta.querySelector(".meta-sep")).toBeNull();
+    expect(meta.querySelector(".meta-text").textContent).toBe(LONG_RUN);
+    expect(meta.getAttribute("title")).toBe(LONG_RUN);
+  });
+
+  it("renders Step-first metadata in the preview modal for HTML items", async () => {
+    getLogs.mockResolvedValue([
+      {
+        step: 42,
+        "report/summary": {
+          _type: "trackio.html",
+          file_path: "summary.html",
+        },
+      },
+    ]);
+
+    const run = { id: "run-1", name: LONG_RUN };
+    component = mount(Media, {
+      target,
+      props: {
+        project: "audio-factors",
+        selectedRuns: [run],
+        allRuns: [run],
+      },
+    });
+
+    await vi.waitFor(() => {
+      expect(target.querySelector(".html-gallery-item .expand-button")).not.toBeNull();
+    });
+
+    target.querySelector(".html-gallery-item .expand-button").click();
     await tick();
 
-    const cardMeta = target.querySelector(".object-meta");
-    const cardStep = cardMeta.querySelector(".meta-step");
-    const cardRun = cardMeta.querySelector(".meta-text");
-    expect(cardStep.textContent).toBe("Step 500");
-    expect(cardRun.textContent).toBe(LONG_RUN);
-    expect(cardStep.compareDocumentPosition(cardRun) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
-    expect(cardMeta.getAttribute("title")).toBe(`${LONG_RUN} — Step 500`);
-
-    await unmount(component);
-    component = mount(Object3DModal, {
-      target,
-      props: { item },
-    });
-    await tick();
-
-    const footerMeta = target.querySelector(".footer-meta");
-    const footerStep = footerMeta.querySelector(".footer-step");
-    const footerRun = footerMeta.querySelector(".footer-run");
-    expect(footerStep.textContent).toBe("Step 500");
-    expect(footerRun.textContent).toBe(LONG_RUN);
-    expect(footerStep.compareDocumentPosition(footerRun) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
-    expect(footerMeta.getAttribute("title")).toBe(`${LONG_RUN} — Step 500`);
+    const modalMeta = target.querySelector(".image-modal-meta");
+    expect(modalMeta).not.toBeNull();
+    const modalStep = modalMeta.querySelector(".meta-step");
+    const modalRun = modalMeta.querySelector(".meta-text");
+    expect(modalStep.textContent).toBe("Step 42");
+    expect(modalRun.textContent).toBe(LONG_RUN);
+    expect(modalStep.compareDocumentPosition(modalRun) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    expect(modalMeta.getAttribute("title")).toBe(`${LONG_RUN} — Step 42`);
   });
 });

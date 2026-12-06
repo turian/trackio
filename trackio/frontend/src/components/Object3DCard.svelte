@@ -59,7 +59,7 @@
         ? ` · ${pointSummary()}`
         : ""}
     </div>
-    {#if item._run !== undefined}
+    {#if item._run}
       <div
         class="object-meta"
         title={item.step != null ? `${item._run} — Step ${item.step}` : item._run}
@@ -156,7 +156,7 @@
     flex-shrink: 0;
     white-space: nowrap;
     font-weight: 500;
-    color: var(--body-text-color, #4b5563);
+    color: var(--body-text-color, #1f2937);
   }
   .meta-sep {
     flex-shrink: 0;
