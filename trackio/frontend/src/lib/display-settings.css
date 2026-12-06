@@ -1,0 +1,95 @@
+/* Independent optional display toggles — inert when all toggles are off. */
+
+html[data-display-condensed-font="true"] button,
+html[data-display-condensed-font="true"] input,
+html[data-display-condensed-font="true"] select,
+html[data-display-condensed-font="true"] textarea {
+  font-family: inherit;
+}
+
+/* Minimal borders (flat cards) */
+html[data-display-minimal-borders="true"] .accordion {
+  border-color: transparent;
+  border-radius: 0;
+  background: transparent;
+}
+
+html[data-display-minimal-borders="true"] .accordion-header {
+  border-bottom: 1px solid var(--border-color-primary, #e5e7eb);
+  background: transparent;
+}
+
+html[data-display-minimal-borders="true"] .plot-container,
+html[data-display-minimal-borders="true"] .gallery-item,
+html[data-display-minimal-borders="true"] .object-card,
+html[data-display-minimal-borders="true"] .commands-table,
+html[data-display-minimal-borders="true"] .agent-panel,
+html[data-display-minimal-borders="true"] .example-block {
+  border-color: transparent;
+  box-shadow: none;
+}
+
+html[data-display-minimal-borders="true"] .plot-container {
+  background: var(--background-fill-secondary, #f9fafb);
+}
+
+/* Compact density */
+html[data-display-compact-density="true"] .navbar {
+  min-height: 38px;
+}
+
+html[data-display-compact-density="true"] .nav-link {
+  padding: 7px 12px;
+}
+
+html[data-display-compact-density="true"] .metrics-page,
+html[data-display-compact-density="true"] .system-page,
+html[data-display-compact-density="true"] .media-page,
+html[data-display-compact-density="true"] .settings-page,
+html[data-display-compact-density="true"] .runs-page {
+  padding: 12px 16px;
+}
+
+html[data-display-compact-density="true"] .accordion {
+  margin-bottom: 8px;
+}
+
+html[data-display-compact-density="true"] .accordion-header {
+  padding: 6px 10px;
+}
+
+html[data-display-compact-density="true"] .accordion-body {
+  padding: 0 10px 10px;
+}
+
+html[data-display-compact-density="true"] .plot-grid {
+  --plot-gap: 10px;
+  gap: 10px;
+}
+
+html[data-display-compact-density="true"] .plot-container {
+  padding: 8px;
+}
+
+html[data-display-compact-density="true"] .gallery {
+  gap: 8px;
+}
+
+html[data-display-compact-density="true"] .gallery-item,
+html[data-display-compact-density="true"] .object-card {
+  padding: 6px;
+  gap: 4px;
+}
+
+html[data-display-compact-density="true"] .runs-table th,
+html[data-display-compact-density="true"] .runs-table td {
+  padding: 5px 8px;
+}
+
+html[data-display-compact-density="true"] .settings-section {
+  margin-bottom: 20px;
+}
+
+html[data-display-compact-density="true"] .command-row {
+  padding: 6px 10px;
+}

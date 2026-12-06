@@ -1,4 +1,5 @@
 :root {
+	--font: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
 	--primary-50: #fff7ed;
 	--primary-100: #ffedd5;
 	--primary-200: #fed7aa;
