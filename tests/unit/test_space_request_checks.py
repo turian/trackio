@@ -168,3 +168,73 @@ def test_force_sync_does_not_skip_the_dataset_import(space_client, monkeypatch):
     assert response.status_code == 200
     assert loads == [1]
     assert SQLiteStorage._dataset_import_attempted is False
+
+
+def test_run_mutations_allowed_with_bearer_token_on_spaces(space_client, monkeypatch):
+    SQLiteStorage.bulk_log("proj", "old", [{"loss": 1.0}], steps=[0])
+    seen = []
+    monkeypatch.setattr(server, "check_hf_token_has_write_access", seen.append)
+    headers = {"Authorization": "Bearer hf_write"}
+
+    status = space_client.post("/api/get_run_mutation_status", json={}, headers=headers)
+    assert status.status_code == 200
+    assert status.json()["data"] == {
+        "spaces": True,
+        "allowed": True,
+        "auth": "bearer",
+    }
+
+    renamed = space_client.post(
+        "/api/rename_run",
+        json={"project": "proj", "old_name": "old", "new_name": "new"},
+        headers=headers,
+    )
+    assert renamed.status_code == 200
+    assert SQLiteStorage.get_runs("proj") == ["new"]
+
+    deleted = space_client.post(
+        "/api/delete_run",
+        json={"project": "proj", "run": "new"},
+        headers=headers,
+    )
+    assert deleted.status_code == 200
+    assert deleted.json()["data"] is True
+    assert SQLiteStorage.get_runs("proj") == []
+    assert seen == ["hf_write", "hf_write", "hf_write"]
+
+
+def test_run_mutations_reject_insufficient_bearer_token_on_spaces(
+    space_client, monkeypatch
+):
+    SQLiteStorage.bulk_log("proj", "victim", [{"loss": 1.0}], steps=[0])
+
+    def deny(token):
+        raise PermissionError("no write access")
+
+    monkeypatch.setattr(server, "check_hf_token_has_write_access", deny)
+    headers = {"Authorization": "Bearer hf_read"}
+
+    status = space_client.post("/api/get_run_mutation_status", json={}, headers=headers)
+    assert status.status_code == 200
+    assert status.json()["data"] == {
+        "spaces": True,
+        "allowed": False,
+        "auth": "bearer_insufficient",
+    }
+
+    renamed = space_client.post(
+        "/api/rename_run",
+        json={"project": "proj", "old_name": "victim", "new_name": "stolen"},
+        headers=headers,
+    )
+    assert renamed.status_code == 400
+    assert "no write access" in renamed.json()["error"]
+
+    deleted = space_client.post(
+        "/api/delete_run",
+        json={"project": "proj", "run": "victim"},
+        headers=headers,
+    )
+    assert deleted.status_code == 400
+    assert "no write access" in deleted.json()["error"]
+    assert SQLiteStorage.get_runs("proj") == ["victim"]
