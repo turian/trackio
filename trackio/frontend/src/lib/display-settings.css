@@ -34,10 +34,6 @@ html[data-display-minimal-borders="true"] .plot-container {
 }
 
 /* Compact density */
-html[data-display-compact-density="true"] .navbar {
-  min-height: 38px;
-}
-
 html[data-display-compact-density="true"] .nav-link {
   padding: 7px 12px;
 }

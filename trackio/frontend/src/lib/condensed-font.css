@@ -1,0 +1,39 @@
+/* Lazily imported only when the user enables the Condensed font display toggle.
+   Bundled locally via @fontsource/roboto-condensed so no third-party network
+   requests are made (works offline, on air-gapped clusters, and under strict CSP). */
+
+@font-face {
+  font-family: "Roboto Condensed";
+  font-style: normal;
+  font-display: swap;
+  font-weight: 400;
+  src: url("@fontsource/roboto-condensed/files/roboto-condensed-latin-400-normal.woff2")
+    format("woff2");
+}
+
+@font-face {
+  font-family: "Roboto Condensed";
+  font-style: normal;
+  font-display: swap;
+  font-weight: 500;
+  src: url("@fontsource/roboto-condensed/files/roboto-condensed-latin-500-normal.woff2")
+    format("woff2");
+}
+
+@font-face {
+  font-family: "Roboto Condensed";
+  font-style: normal;
+  font-display: swap;
+  font-weight: 600;
+  src: url("@fontsource/roboto-condensed/files/roboto-condensed-latin-600-normal.woff2")
+    format("woff2");
+}
+
+@font-face {
+  font-family: "Roboto Condensed";
+  font-style: normal;
+  font-display: swap;
+  font-weight: 700;
+  src: url("@fontsource/roboto-condensed/files/roboto-condensed-latin-700-normal.woff2")
+    format("woff2");
+}

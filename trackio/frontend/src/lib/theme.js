@@ -1,8 +1,5 @@
 const THEME_KEY = "trackio_theme_preference";
 const DISPLAY_SETTINGS_KEY = "trackio_display_settings";
-const ROBOTO_CONDENSED_STYLESHEET_ID = "trackio-roboto-condensed-font";
-const ROBOTO_CONDENSED_HREF =
-  "https://fonts.googleapis.com/css2?family=Roboto+Condensed:wght@400;500;600;700&display=swap";
 const CONDENSED_FONT =
   '"Roboto Condensed", "Arial Narrow", -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif';
 
@@ -38,6 +35,7 @@ export const DISPLAY_SETTING_OPTIONS = Object.freeze([
 
 let _listeners = [];
 let _displaySettings = { ...DEFAULT_DISPLAY_SETTINGS };
+let _condensedFontLoaded = false;
 
 export function onThemeChange(fn) {
   _listeners.push(fn);
@@ -106,14 +104,17 @@ const darkOverrides = {
 };
 
 const neutralLightOverrides = {
-  "--primary-50": "#f1f5f9",
-  "--primary-100": "#e2e8f0",
-  "--primary-200": "#cbd5e1",
-  "--primary-300": "#94a3b8",
-  "--primary-400": "#64748b",
+  "--primary-50": "#f8fafc",
+  "--primary-100": "#f1f5f9",
+  "--primary-200": "#e2e8f0",
+  "--primary-300": "#cbd5e1",
+  "--primary-400": "#94a3b8",
   "--primary-500": "#334155",
   "--primary-600": "#1e293b",
   "--primary-700": "#0f172a",
+  "--primary-800": "#0c1322",
+  "--primary-900": "#090e1a",
+  "--primary-950": "#020617",
   "--color-accent": "#334155",
   "--color-accent-soft": "#f1f5f9",
   "--slider-color": "#334155",
@@ -126,33 +127,34 @@ const neutralLightOverrides = {
 
 const neutralDarkOverrides = {
   "--primary-50": "#27272a",
-  "--primary-100": "#334155",
-  "--primary-200": "#475569",
-  "--primary-300": "#94a3b8",
+  "--primary-100": "#f1f5f9",
+  "--primary-200": "#e2e8f0",
+  "--primary-300": "#cbd5e1",
   "--primary-400": "#94a3b8",
   "--primary-500": "#64748b",
   "--primary-600": "#475569",
   "--primary-700": "#334155",
-  "--color-accent": "#64748b",
+  "--primary-800": "#1e293b",
+  "--primary-900": "#0f172a",
+  "--primary-950": "#020617",
+  // #94a3b8 gives ~7.5:1 contrast on #0f0f11 and ~7.0:1 on #18181b (WCAG AA+).
+  "--color-accent": "#94a3b8",
   "--color-accent-soft": "#27272a",
-  "--slider-color": "#64748b",
-  "--input-background-fill-focus": "#64748b",
-  "--input-border-color-focus": "#94a3b8",
-  "--checkbox-background-color-selected": "#64748b",
-  "--checkbox-border-color-focus": "#94a3b8",
-  "--checkbox-border-color-selected": "#64748b",
+  "--slider-color": "#94a3b8",
+  "--input-background-fill-focus": "#94a3b8",
+  "--input-border-color-focus": "#cbd5e1",
+  "--checkbox-background-color-selected": "#94a3b8",
+  "--checkbox-border-color-focus": "#cbd5e1",
+  "--checkbox-border-color-selected": "#94a3b8",
 };
 
 const neutralOverrideKeys = Object.keys(neutralLightOverrides);
+const displaySettingKeys = Object.keys(DEFAULT_DISPLAY_SETTINGS);
 
-function _ensureCondensedFontStylesheet() {
-  if (typeof document === "undefined" || !document.head) return;
-  if (document.getElementById(ROBOTO_CONDENSED_STYLESHEET_ID)) return;
-  const link = document.createElement("link");
-  link.id = ROBOTO_CONDENSED_STYLESHEET_ID;
-  link.rel = "stylesheet";
-  link.href = ROBOTO_CONDENSED_HREF;
-  document.head.appendChild(link);
+function _ensureCondensedFontLoaded() {
+  if (_condensedFontLoaded) return;
+  _condensedFontLoaded = true;
+  void import("./condensed-font.css");
 }
 
 function _syncPaletteOverrides(root) {
@@ -175,12 +177,11 @@ function _syncPaletteOverrides(root) {
 
 export function normalizeDisplaySettings(raw) {
   const input = raw && typeof raw === "object" ? raw : {};
-  return {
-    condensedFont: Boolean(input.condensedFont),
-    minimalBorders: Boolean(input.minimalBorders),
-    compactDensity: Boolean(input.compactDensity),
-    neutralPalette: Boolean(input.neutralPalette),
-  };
+  const normalized = {};
+  for (const key of displaySettingKeys) {
+    normalized[key] = Boolean(input[key]);
+  }
+  return normalized;
 }
 
 export function getDisplaySettings() {
@@ -189,6 +190,7 @@ export function getDisplaySettings() {
     if (!saved) return { ...DEFAULT_DISPLAY_SETTINGS };
     return normalizeDisplaySettings(JSON.parse(saved));
   } catch {
+    // Fall back to defaults when storage is unavailable or contains corrupt JSON.
     return { ...DEFAULT_DISPLAY_SETTINGS };
   }
 }
@@ -199,18 +201,16 @@ export function applyDisplaySettings(settings) {
   if (typeof document === "undefined") return normalized;
 
   const root = document.documentElement;
-  const setFlag = (attr, enabled) => {
-    if (enabled) root.dataset[attr] = "true";
+  // Expose each toggle as a data-display-* attribute (including
+  // data-display-neutral-palette as a CSS styling hook).
+  for (const key of displaySettingKeys) {
+    const attr = `display${key[0].toUpperCase()}${key.slice(1)}`;
+    if (normalized[key]) root.dataset[attr] = "true";
     else delete root.dataset[attr];
-  };
-
-  setFlag("displayCondensedFont", normalized.condensedFont);
-  setFlag("displayMinimalBorders", normalized.minimalBorders);
-  setFlag("displayCompactDensity", normalized.compactDensity);
-  setFlag("displayNeutralPalette", normalized.neutralPalette);
+  }
 
   if (normalized.condensedFont) {
-    _ensureCondensedFontStylesheet();
+    _ensureCondensedFontLoaded();
     root.style.setProperty("--font", CONDENSED_FONT);
   } else {
     root.style.removeProperty("--font");
@@ -225,14 +225,16 @@ export function setDisplaySettings(settings) {
   try {
     localStorage.setItem(DISPLAY_SETTINGS_KEY, JSON.stringify(normalized));
   } catch {
+    // Ignore storage quota / privacy-mode write errors; in-memory state still applies.
   }
   return applyDisplaySettings(normalized);
 }
 
 export function updateDisplaySetting(key, enabled) {
-  const current = getDisplaySettings();
-  if (!Object.hasOwn(DEFAULT_DISPLAY_SETTINGS, key)) return current;
-  return setDisplaySettings({ ...current, [key]: Boolean(enabled) });
+  if (!Object.hasOwn(DEFAULT_DISPLAY_SETTINGS, key)) {
+    return { ..._displaySettings };
+  }
+  return setDisplaySettings({ ..._displaySettings, [key]: Boolean(enabled) });
 }
 
 export function applyTheme(themeName) {

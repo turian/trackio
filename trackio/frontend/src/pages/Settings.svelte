@@ -194,29 +194,29 @@
               Optional visual adjustments. All toggles are off by default to preserve the standard Trackio look.
             </p>
           </div>
-          {#if hasCustomDisplaySettings}
-            <button
-              type="button"
-              class="reset-display-btn"
-              onclick={resetDisplaySettings}
-            >
-              Reset defaults
-            </button>
-          {/if}
+          <button
+            type="button"
+            class="reset-display-btn"
+            disabled={!hasCustomDisplaySettings}
+            onclick={resetDisplaySettings}
+          >
+            Reset defaults
+          </button>
         </div>
         <div class="display-toggles">
           {#each DISPLAY_SETTING_OPTIONS as option}
+            {@const descId = `display-toggle-desc-${option.key}`}
             <label class="display-toggle-row">
               <span class="display-toggle-copy">
                 <span class="display-toggle-label">{option.label}</span>
-                <span class="display-toggle-desc">{option.description}</span>
+                <span id={descId} class="display-toggle-desc">{option.description}</span>
               </span>
               <input
                 type="checkbox"
                 role="switch"
                 class="display-switch"
                 checked={displaySettings[option.key]}
-                aria-label={option.label}
+                aria-describedby={descId}
                 onchange={(event) =>
                   toggleDisplaySetting(option.key, event.currentTarget.checked)}
               />
@@ -477,9 +477,13 @@
     font-size: var(--text-xs, 11px);
     cursor: pointer;
   }
-  .reset-display-btn:hover {
+  .reset-display-btn:hover:not(:disabled) {
     color: var(--body-text-color, #1f2937);
     background: var(--background-fill-secondary, #f9fafb);
+  }
+  .reset-display-btn:disabled {
+    opacity: 0.45;
+    cursor: default;
   }
   .display-toggles {
     display: flex;
@@ -526,7 +530,7 @@
     width: 34px;
     height: 20px;
     flex-shrink: 0;
-    border: 1px solid var(--border-color-primary, #d1d5db);
+    border: 1px solid var(--neutral-400, #9ca3af);
     border-radius: 999px;
     background: var(--border-color-primary, #d1d5db);
     cursor: pointer;
