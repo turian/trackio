@@ -113,11 +113,24 @@
       <div class="hint">Orbit: drag · Pan: right-drag · Zoom: wheel</div>
     </div>
     <footer>
-      <span>{item._run ? `Run: ${item._run} · Step: ${item.step}` : item.key || ""}</span>
+      {#if item._run}
+        <span
+          class="footer-meta"
+          title={item.step != null ? `${item._run} — Step ${item.step}` : item._run}
+        >
+          {#if item.step != null}
+            <span class="footer-step">Step {item.step}</span>
+            <span class="footer-sep" aria-hidden="true">·</span>
+          {/if}
+          <span class="footer-run">{item._run}</span>
+        </span>
+      {:else}
+        <span>{item.key || ""}</span>
+      {/if}
       {#if Number.isFinite(status.renderedPointCount)}
-        <span>{status.renderedPointCount.toLocaleString()} of {status.originalPointCount.toLocaleString()} points rendered</span>
+        <span class="footer-points">{status.renderedPointCount.toLocaleString()} of {status.originalPointCount.toLocaleString()} points rendered</span>
       {:else if Number.isFinite(item.rendered_point_count)}
-        <span>{item.rendered_point_count.toLocaleString()} of {item.original_point_count.toLocaleString()} points</span>
+        <span class="footer-points">{item.rendered_point_count.toLocaleString()} of {item.original_point_count.toLocaleString()} points</span>
       {/if}
     </footer>
   </div>
@@ -159,6 +172,32 @@
     border-top: 1px solid var(--border-color-primary, #e5e7eb);
     color: var(--body-text-color-subdued, #6b7280);
     font-size: 11px;
+  }
+  .footer-meta {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    min-width: 0;
+    font-variant-numeric: tabular-nums;
+  }
+  .footer-step {
+    flex-shrink: 0;
+    white-space: nowrap;
+    font-weight: 500;
+    color: var(--body-text-color, #1f2937);
+  }
+  .footer-sep {
+    flex-shrink: 0;
+  }
+  .footer-run {
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .footer-points {
+    flex-shrink: 0;
+    white-space: nowrap;
   }
   h2 { margin: 0; font-size: 14px; }
   p { margin: 2px 0 0; color: var(--body-text-color-subdued, #6b7280); font-size: 11px; text-transform: capitalize; }

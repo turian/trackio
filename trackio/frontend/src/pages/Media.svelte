@@ -358,9 +358,16 @@
     </div>
   {:else}
     {#snippet meta(item)}
-      <div class="meta">
+      <div
+        class="meta"
+        title={item.step != null ? `${item._run} — Step ${item.step}` : item._run}
+      >
         <span class="run-dot" style:background={runColor(item)}></span>
-        <span class="meta-text">{item._run}, Step: {item.step}</span>
+        {#if item.step != null}
+          <span class="meta-step">Step {item.step}</span>
+          <span class="meta-sep" aria-hidden="true">·</span>
+        {/if}
+        <span class="meta-text">{item._run}</span>
       </div>
     {/snippet}
     {#snippet expandButton(onclick, label)}
@@ -735,9 +742,18 @@
         {#if selectedImage.caption}
           <div class="image-modal-caption">{selectedImage.caption}</div>
         {/if}
-        <div class="meta image-modal-meta">
+        <div
+          class="meta image-modal-meta"
+          title={selectedImage.step != null
+            ? `${selectedImage._run} — Step ${selectedImage.step}`
+            : selectedImage._run}
+        >
           <span class="run-dot" style:background={runColor(selectedImage)}></span>
-          <span class="meta-text">{selectedImage._run}, Step: {selectedImage.step}</span>
+          {#if selectedImage.step != null}
+            <span class="meta-step">Step {selectedImage.step}</span>
+            <span class="meta-sep" aria-hidden="true">·</span>
+          {/if}
+          <span class="meta-text">{selectedImage._run}</span>
           {#if selectedImageIndex !== null && selectedImageList.length > 1}
             <span class="image-modal-count">{selectedImageIndex + 1} / {selectedImageList.length}</span>
           {/if}
@@ -826,7 +842,8 @@
   .meta {
     display: flex;
     align-items: center;
-    gap: 3px;
+    gap: 4px;
+    min-width: 0;
     font-size: var(--text-xs, 11px);
     color: var(--body-text-color-subdued, #9ca3af);
     font-variant-numeric: tabular-nums;
@@ -838,7 +855,17 @@
     flex-shrink: 0;
     margin: 0 2px;
   }
+  .meta-step {
+    flex-shrink: 0;
+    white-space: nowrap;
+    font-weight: 500;
+    color: var(--body-text-color, #4b5563);
+  }
+  .meta-sep {
+    flex-shrink: 0;
+  }
   .meta-text {
+    min-width: 0;
     white-space: nowrap;
     overflow: hidden;
     text-overflow: ellipsis;
@@ -1161,6 +1188,8 @@
     justify-content: center;
   }
   .image-modal-count {
+    flex-shrink: 0;
+    white-space: nowrap;
     margin-left: 8px;
   }
   .table-section {
