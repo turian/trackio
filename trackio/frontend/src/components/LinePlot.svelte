@@ -8,7 +8,7 @@
     createVegaViewManager,
     observeNearViewport,
   } from "../lib/chartLifecycle.js";
-  import { escapeVegaField } from "../lib/vega.js";
+  import { escapeVegaField, prepareYScale } from "../lib/vega.js";
 
   let {
     data = [],
@@ -24,6 +24,7 @@
     title = "",
     xLim = null,
     yExtent = undefined,
+    logScaleY = false,
     onSelect = null,
     onResetZoom = null,
     draggable = false,
@@ -121,11 +122,11 @@
     );
   }
 
-  function splitData() {
-    const originalData = data.filter(
+  function splitData(sourceData = data) {
+    const originalData = sourceData.filter(
       (d) => d.data_type === "original" || !d.data_type,
     );
-    const smoothedData = data.filter((d) => d.data_type === "smoothed");
+    const smoothedData = sourceData.filter((d) => d.data_type === "smoothed");
     return { originalData, smoothedData, hasSmoothed: smoothedData.length > 0 };
   }
 
@@ -150,9 +151,11 @@
       (r) => colorMap[r] || "#999",
     );
 
-    const { originalData, smoothedData, hasSmoothed } = splitData();
+    const preparedY = prepareYScale(data, y, yExtent, logScaleY);
+    const plotRows = preparedY.data;
+    const { originalData, smoothedData, hasSmoothed } = splitData(plotRows);
     lastHasSmoothed = hasSmoothed;
-    const xDomain = computeXDomain(originalData);
+    const xDomain = computeXDomain(originalData.length > 0 ? originalData : plotRows);
     const xVegaField = escapeVegaField(x);
     const yVegaField = escapeVegaField(y);
     const colorVegaField = escapeVegaField(colorField);
@@ -169,7 +172,8 @@
     const yEnc = {
       field: yVegaField,
       type: "quantitative",
-      ...(yExtent ? { scale: { domain: yExtent } } : {}),
+      ...(preparedY.scale ? { scale: preparedY.scale } : {}),
+      ...(preparedY.axis ? { axis: preparedY.axis } : {}),
     };
     const colorEnc = hasColor
       ? {
@@ -265,13 +269,13 @@
       );
     } else {
       layers.push({
-        data: { name: "data_plot", values: data },
+        data: { name: "data_plot", values: plotRows },
         mark: lineMark(),
         encoding: { x: xEnc, y: yEnc, ...colorEnc, ...dashEnc },
         name: "plot",
       });
       layers.push(
-        hoverPointLayer({ data: { name: "data_plot", values: data } }, "hover_points"),
+        hoverPointLayer({ data: { name: "data_plot", values: plotRows } }, "hover_points"),
       );
     }
 
@@ -317,11 +321,16 @@
   }
 
   function getStructuralKey() {
-    const { originalData } = splitData();
-    const xDomain = computeXDomain(originalData);
+    const preparedY = prepareYScale(data, y, yExtent, logScaleY);
+    const { originalData } = splitData(preparedY.data);
+    const xDomain = computeXDomain(
+      originalData.length > 0 ? originalData : preparedY.data,
+    );
     const xKey = xDomain ? `${xDomain[0]},${xDomain[1]}` : "auto";
-    const yKey = yExtent ? `${yExtent[0]},${yExtent[1]}` : "auto";
-    return `${y}\0${x}\0${colorSpecKey}\0${dashSpecKey}\0${title}\0${fullscreen}\0${!!onSelect}\0${xKey}\0${yKey}`;
+    const yDomain = preparedY.scale?.domain;
+    const yKey = yDomain ? `${yDomain[0]},${yDomain[1]}` : "auto";
+    const yScaleType = preparedY.useLogY ? "log" : "linear";
+    return `${y}\0${x}\0${colorSpecKey}\0${dashSpecKey}\0${title}\0${fullscreen}\0${!!onSelect}\0${xKey}\0${yKey}\0${yScaleType}`;
   }
 
   function replaceDataset(v, name, newData) {
@@ -333,7 +342,8 @@
     const view = viewManager.current;
     if (!view) return false;
 
-    const { originalData, smoothedData, hasSmoothed } = splitData();
+    const preparedY = prepareYScale(data, y, yExtent, logScaleY);
+    const { originalData, smoothedData, hasSmoothed } = splitData(preparedY.data);
 
     if (hasSmoothed !== lastHasSmoothed) return false;
 
@@ -342,7 +352,7 @@
         replaceDataset(view, "data_original", originalData);
         replaceDataset(view, "data_smoothed", smoothedData);
       } else {
-        replaceDataset(view, "data_plot", data);
+        replaceDataset(view, "data_plot", preparedY.data);
       }
 
       view.run();
@@ -562,6 +572,7 @@
     dashSpecKey;
     xLim;
     yExtent;
+    logScaleY;
     title;
     fullscreen;
     container;

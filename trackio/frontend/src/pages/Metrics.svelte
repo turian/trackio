@@ -85,7 +85,7 @@
   );
 
   function getPlotResult(metric) {
-    return computeMetricPlotData(masterData, xColumn, metric, xLim);
+    return computeMetricPlotData(masterData, xColumn, metric, xLim, logScaleY);
   }
 
   let autoLayout = $derived(isAutoPanels(panelsPerRow));
@@ -179,7 +179,7 @@
     for (const run of selectedRuns) {
       const logs = rawDataCache.get(run.id ?? run.name);
       if (!logs) continue;
-      const result = processRunData(logs, run, smoothing, xAxis, logScaleX, logScaleY);
+      const result = processRunData(logs, run, smoothing, xAxis, logScaleX);
       if (result) {
         allRows.push(...result.rows);
         xColumn = result.xColumn;
@@ -331,7 +331,6 @@
     smoothing;
     xAxis;
     logScaleX;
-    logScaleY;
     if (hasLoaded) {
       processFromCache();
     }
@@ -511,6 +510,7 @@
                     {colorMap}
                     {xLim}
                     {yExtent}
+                    {logScaleY}
                     onSelect={handlePlotSelect}
                     onResetZoom={handleResetZoom}
                     draggable={true}
@@ -566,6 +566,7 @@
                         {colorMap}
                         {xLim}
                         {yExtent}
+                        {logScaleY}
                         onSelect={handlePlotSelect}
                         onResetZoom={handleResetZoom}
                         draggable={true}

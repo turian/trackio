@@ -76,7 +76,8 @@
     const lim = xLim;
     for (const g of Object.values(metricGroups)) {
       for (const m of g.direct) {
-        if (!map.has(m)) map.set(m, computeMetricPlotData(systemData, xColumn, m, lim));
+        if (!map.has(m))
+          map.set(m, computeMetricPlotData(systemData, xColumn, m, lim, logScaleY));
       }
     }
     return map;
@@ -106,7 +107,7 @@
     for (const [groupName, comparisonMetrics] of comparisonMetricsByGroup.entries()) {
       for (const [metricName, metrics] of Object.entries(comparisonMetrics)) {
         const key = `sys:${groupName}:compare:${metricName}`;
-        map.set(key, computeComparisonPlotData(systemData, xColumn, metrics, lim));
+        map.set(key, computeComparisonPlotData(systemData, xColumn, metrics, lim, logScaleY));
       }
     }
     return map;
@@ -186,7 +187,6 @@
         smoothing,
         "time",
         logScaleX,
-        logScaleY,
       );
       if (!result) continue;
       nextXColumn = result.xColumn;
@@ -356,7 +356,6 @@
   $effect(() => {
     smoothing;
     logScaleX;
-    logScaleY;
     if (hasLoaded) {
       processFromCache();
     }
@@ -473,7 +472,7 @@
     return ordered;
   }
 
-  function computeComparisonPlotData(rows, xColumn, metrics, xLim) {
+  function computeComparisonPlotData(rows, xColumn, metrics, xLim, logY = false) {
     if (!metrics || metrics.length === 0) {
       return { data: [], yExtent: undefined };
     }
@@ -495,6 +494,17 @@
           data_type: row.data_type,
         });
       }
+    }
+
+    const filterPositive =
+      logY &&
+      relevant.some(
+        (row) => typeof row.value === "number" && Number.isFinite(row.value) && row.value > 0,
+      );
+    if (filterPositive) {
+      relevant = relevant.filter(
+        (row) => typeof row.value === "number" && Number.isFinite(row.value) && row.value > 0,
+      );
     }
 
     if (xLim) {
@@ -519,14 +529,14 @@
       relevant = filtered;
     }
 
-    const originals = relevant.filter(
-      (row) => row.data_type === "original" || !row.data_type,
-    );
+    const extentRows = filterPositive
+      ? relevant
+      : relevant.filter((row) => row.data_type === "original" || !row.data_type);
     let yExtent = undefined;
-    if (originals.length > 0) {
+    if (extentRows.length > 0) {
       let yMin = Infinity;
       let yMax = -Infinity;
-      for (const row of originals) {
+      for (const row of extentRows) {
         if (row.value < yMin) yMin = row.value;
         if (row.value > yMax) yMax = row.value;
       }
@@ -618,6 +628,7 @@
                   colorDisplayField="run"
                   {xLim}
                   {yExtent}
+                  {logScaleY}
                   onSelect={handlePlotSelect}
                   onResetZoom={handleResetZoom}
                   draggable={true}
@@ -659,6 +670,7 @@
                     dashLabel="Device"
                     {xLim}
                     {yExtent}
+                    {logScaleY}
                     onSelect={handlePlotSelect}
                     onResetZoom={handleResetZoom}
                     draggable={true}

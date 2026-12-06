@@ -13,7 +13,6 @@ export function processRunData(
   smoothingGranularity,
   xAxis,
   logScaleX,
-  logScaleY,
 ) {
   if (!logs || logs.length === 0) return null;
 
@@ -54,17 +53,6 @@ export function processRunData(
   const yCols = numericCols.filter(
     (c) => !RESERVED_KEYS.includes(c) && c !== xColumn,
   );
-
-  if (logScaleY) {
-    rows.forEach((r) => {
-      yCols.forEach((col) => {
-        if (r[col] != null && typeof r[col] === "number") {
-          const v = r[col];
-          r[col] = v <= 0 ? Math.log10(Math.max(v, 0) + 1) : Math.log10(v);
-        }
-      });
-    });
-  }
 
   const runId = typeof run === "string" ? run : (run?.id ?? run?.name);
   const runName = typeof run === "string" ? run : (run?.name ?? run?.id);
@@ -151,10 +139,26 @@ export function getMetricColumns(rows) {
   return getNumericColumns(rows).filter((c) => !RESERVED_KEYS.includes(c));
 }
 
-export function computeMetricPlotData(masterData, xColumn, metric, xLim) {
+export function computeMetricPlotData(
+  masterData,
+  xColumn,
+  metric,
+  xLim,
+  logScaleY = false,
+) {
   let relevant = masterData.filter(
     (r) => r[metric] != null && r[metric] !== undefined,
   );
+  const filterPositive =
+    logScaleY &&
+    relevant.some(
+      (r) => typeof r[metric] === "number" && Number.isFinite(r[metric]) && r[metric] > 0,
+    );
+  if (filterPositive) {
+    relevant = relevant.filter(
+      (r) => typeof r[metric] === "number" && Number.isFinite(r[metric]) && r[metric] > 0,
+    );
+  }
   if (xLim) {
     const groups = new Map();
     for (const r of relevant) {
@@ -175,14 +179,14 @@ export function computeMetricPlotData(masterData, xColumn, metric, xLim) {
     }
     relevant = filtered;
   }
-  const originals = relevant.filter(
-    (r) => r.data_type === "original" || !r.data_type,
-  );
+  const extentRows = filterPositive
+    ? relevant
+    : relevant.filter((r) => r.data_type === "original" || !r.data_type);
   let yExtent = undefined;
-  if (originals.length > 0) {
+  if (extentRows.length > 0) {
     let yMin = Infinity;
     let yMax = -Infinity;
-    for (const r of originals) {
+    for (const r of extentRows) {
       const v = r[metric];
       if (v != null) {
         if (v < yMin) yMin = v;

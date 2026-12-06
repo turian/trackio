@@ -126,3 +126,48 @@ describe("processRunData log-scale time axis", () => {
     expect(times[4]).toBeCloseTo(Math.log10(2));
   });
 });
+
+describe("log-scale y-axis data preparation", () => {
+  test("preserves raw un-logged metric values in processRunData", () => {
+    const logs = [
+      { step: 0, loss: 7.0 },
+      { step: 1, loss: 1.0 },
+      { step: 2, loss: 0.52 },
+    ];
+    const { rows } = processRunData(logs, "run-1", 0, "step", false);
+    expect(rows.map((r) => r.loss)).toEqual([7.0, 1.0, 0.52]);
+  });
+
+  test("computeMetricPlotData filters non-positive values when logScaleY is enabled and positive values exist", () => {
+    const logs = [
+      { step: 0, metric: 0 },
+      { step: 1, metric: 100 },
+      { step: 2, metric: 0 },
+      { step: 3, metric: 100 },
+    ];
+    const { rows } = processRunData(logs, "run-1", 3, "step", false);
+    const { data, yExtent } = computeMetricPlotData(rows, "step", "metric", null, true);
+
+    expect(data.every((r) => r.metric > 0)).toBe(true);
+    expect(yExtent[0]).toBeGreaterThan(0);
+    expect(yExtent[1]).toBe(100);
+    // Smoothed values below 100 must remain inside yExtent so they are not clipped.
+    const smoothedMin = Math.min(
+      ...data.filter((r) => r.data_type === "smoothed").map((r) => r.metric),
+    );
+    expect(yExtent[0]).toBeLessThanOrEqual(smoothedMin);
+  });
+
+  test("computeMetricPlotData preserves all-non-positive metrics for linear fallback", () => {
+    const logs = [
+      { step: 0, delta: -2.0 },
+      { step: 1, delta: -0.5 },
+      { step: 2, delta: 0 },
+    ];
+    const { rows } = processRunData(logs, "run-1", 0, "step", false);
+    const { data, yExtent } = computeMetricPlotData(rows, "step", "delta", null, true);
+
+    expect(data.map((r) => r.delta)).toEqual([-2.0, -0.5, 0]);
+    expect(yExtent).toEqual([-2.0, 0]);
+  });
+});

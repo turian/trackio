@@ -90,4 +90,18 @@ describe("System Metrics smoothing", () => {
     );
     expect(plots).toHaveLength(0);
   });
+
+  it("passes logScaleY to plots with un-logged positive values", async () => {
+    await render({ smoothing: 0, logScaleY: true });
+    await vi.waitFor(() => expect(plots).toHaveLength(2));
+
+    const [direct, comparison] = plots;
+    expect(direct.logScaleY).toBe(true);
+    expect(comparison.logScaleY).toBe(true);
+    // Original values stay un-logged (100, not log10(100) = 2), and zero samples are excluded.
+    expect(direct.data.every((row) => row["cpu/utilization"] === 100)).toBe(true);
+    expect(direct.yExtent).toEqual([100, 100]);
+    expect(comparison.data.every((row) => row.value > 0)).toBe(true);
+    expect(comparison.yExtent[0]).toBeGreaterThan(0);
+  });
 });
