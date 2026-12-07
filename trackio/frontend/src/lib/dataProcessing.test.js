@@ -320,7 +320,20 @@ describe("computeMetricPlotData outlier removal", () => {
     expect(yExtent).toEqual([10, 30]);
   });
 
-  test("avoids variance overflow and underflow on extreme-magnitude finite series", () => {
+  test("excludes off-screen spikes on flat multi-sample zoom windows", () => {
+    const logs = [
+      { step: 0, loss: 10000 },
+      ...Array.from({ length: 10 }, (_, i) => ({ step: i + 1, loss: 1 })),
+    ];
+    const { rows } = processRunData(logs, "run-1", 0, "step", false, false);
+    const { yExtent } = computeMetricPlotData(rows, "step", "loss", [1, 10], {
+      removeOutliers: true,
+      outlierSigma: 2,
+    });
+    expect(yExtent).toEqual([1, 1]);
+  });
+
+  test("avoids variance and bound overflow/underflow on extreme-magnitude finite series", () => {
     const base = [1, 1, 1, 1, 1, 1, 1, 1, 1, 100];
     const huge = computeOutlierYExtent(
       base.map((v) => v * 1e198),
@@ -335,5 +348,10 @@ describe("computeMetricPlotData outlier removal", () => {
     );
     expect(tiny[0] / 1e-202).toBeCloseTo(1, 6);
     expect(tiny[1] / 1e-202).toBeCloseTo(70.3, 6);
+
+    const signed = [1, 1, 1, 1, 1, 1, 1, 1, 1, -1].map((v) => v * 1.6e308);
+    const clippedSigned = computeOutlierYExtent(signed, 2);
+    expect(clippedSigned[0] / 1.6e308).toBeCloseTo(-0.4, 6);
+    expect(clippedSigned[1]).toBe(1.6e308);
   });
 });

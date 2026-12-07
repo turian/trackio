@@ -205,16 +205,23 @@ export function computeOutlierYExtent(
     sqSum += d * d;
   }
   const scaledStd = maxScaledDev * Math.sqrt(sqSum / samples.length);
-  const mean = scaledMean * maxAbs;
-  const std = scaledStd * maxAbs;
-  if (!Number.isFinite(std) || std <= 0) {
+  if (!Number.isFinite(scaledStd) || scaledStd <= 0) {
     return [yMin, yMax];
   }
 
-  const rawLo = logScale ? 10 ** (mean - s * std) : mean - s * std;
-  const rawHi = logScale ? 10 ** (mean + s * std) : mean + s * std;
-  const lo = Math.max(yMin, rawLo);
-  const hi = Math.min(yMax, rawHi);
+  let lo;
+  let hi;
+  if (logScale) {
+    const mean = scaledMean * maxAbs;
+    const std = scaledStd * maxAbs;
+    lo = Math.max(yMin, 10 ** (mean - s * std));
+    hi = Math.min(yMax, 10 ** (mean + s * std));
+  } else {
+    const scaledLo = Math.max(yMin / maxAbs, scaledMean - s * scaledStd);
+    const scaledHi = Math.min(yMax / maxAbs, scaledMean + s * scaledStd);
+    lo = Math.max(yMin, scaledLo * maxAbs);
+    hi = Math.min(yMax, scaledHi * maxAbs);
+  }
 
   if (!Number.isFinite(lo) || !Number.isFinite(hi) || lo >= hi) {
     return [yMin, yMax];
@@ -271,11 +278,13 @@ export function computeVisibleYExtent(
       (r) => r[xColumn] >= lo && r[xColumn] <= hi,
     );
     const windowStats = collectFiniteValues(inWindow, yField);
-    // Keep a nonzero Y spread when zooming around a single sample so sloped
-    // segments to retained neighboring points are not flattened.
+    // Keep a nonzero Y spread when zooming tightly around a single sample so
+    // sloped segments to retained neighboring points are not flattened; when
+    // multiple samples are visible inside xLim, use the zoomed window directly
+    // so off-screen spikes do not leak into flat zoomed regions.
     if (
-      windowStats.values.length > 0 &&
-      (windowStats.yMin < windowStats.yMax || stats.yMin === stats.yMax)
+      windowStats.values.length > 1 ||
+      (windowStats.values.length === 1 && stats.yMin === stats.yMax)
     ) {
       stats = windowStats;
     }
