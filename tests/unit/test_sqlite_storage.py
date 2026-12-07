@@ -1554,6 +1554,30 @@ def test_import_from_parquet_rejects_duplicate_columns_and_preserves_existing_da
     assert len(seed_logs_after_empty) == 1
     assert seed_logs_after_empty[0]["loss"] == 1.25
 
+    dup_struct_table = pa.table(
+        {
+            "id": pa.array([1], type=pa.int64()),
+            "run_id": pa.array(["r1"], type=pa.string()),
+            "timestamp": pa.array(["2026-01-01T00:00:00+00:00"], type=pa.string()),
+            "run_name": pa.array(["run1"], type=pa.string()),
+            "step": pa.array([0], type=pa.int64()),
+            "metrics": pa.StructArray.from_arrays(
+                [pa.array([1], type=pa.int64()), pa.array([2], type=pa.int64())],
+                names=["loss", "loss"],
+            ),
+            "log_id": pa.array([None], type=pa.string()),
+            "space_id": pa.array([None], type=pa.string()),
+        }
+    )
+    pq.write_table(dup_struct_table, parquet_path)
+
+    with pytest.raises(ValueError, match="Duplicate struct field names"):
+        SQLiteStorage.import_from_parquet()
+
+    seed_logs_after_dup_struct = SQLiteStorage.get_logs(project, run="seed_run")
+    assert len(seed_logs_after_dup_struct) == 1
+    assert seed_logs_after_dup_struct[0]["loss"] == 1.25
+
 
 def test_import_parquet_json_table_multi_batch_and_rollback(temp_dir):
     import pyarrow as pa
@@ -2371,6 +2395,44 @@ def test_import_from_parquet_handles_user_metrics_and_config_column_collisions(
         writer.add_key_value_metadata(footer_pandas_meta)
     assert pq.ParquetFile(footer_bin_path).schema_arrow.metadata is None
 
+    # Schema metadata with an empty index_columns must NOT hide a footer-declared index.
+    footer_shadow_project = "proj_legacy_footer_pandas_shadowed"
+    footer_shadow_table = pa.table(
+        {
+            "id": pa.array([1], type=pa.int64()),
+            "run_id": pa.array(["rid_1"], type=pa.string()),
+            "timestamp": pa.array(["2026-01-01T00:00:00+00:00"], type=pa.string()),
+            "run_name": pa.array(["run_1"], type=pa.string()),
+            "step": pa.array([0], type=pa.int64()),
+            "metrics": pa.array(['{"loss":7}'], type=pa.string()),
+            "sample_idx": pa.array([42], type=pa.int64()),
+        }
+    ).replace_schema_metadata({b"pandas": orjson.dumps({"index_columns": []})})
+    footer_shadow_path = Path(temp_dir) / f"{footer_shadow_project}.parquet"
+    with pq.ParquetWriter(footer_shadow_path, footer_shadow_table.schema) as writer:
+        writer.write_table(footer_shadow_table)
+        writer.add_key_value_metadata(footer_pandas_meta)
+
+    # Directly verify _struct_array_to_payloads respects a parent null mask even
+    # when underlying child array slots remain non-null in memory.
+    import pyarrow.compute as pc
+
+    masked_struct_arr = pa.StructArray.from_arrays(
+        [
+            pa.array([0.5, None, 99.0], type=pa.float64()),
+            pa.array([None, 0.75, 88.0], type=pa.float64()),
+        ],
+        names=["loss", "acc"],
+        mask=pa.array([False, False, True], type=pa.bool_()),
+    )
+    assert masked_struct_arr.field(0)[2].as_py() == 99.0
+    assert masked_struct_arr.field(1)[2].as_py() == 88.0
+    assert SQLiteStorage._struct_array_to_payloads(masked_struct_arr, pa, pc) == [
+        {"loss": 0.5},
+        {"acc": 0.75},
+        {},
+    ]
+
     SQLiteStorage.import_from_parquet()
 
     assert SQLiteStorage.get_logs(interleaved_str_project, run="run_1")[0]["loss"] == 7
@@ -2385,6 +2447,11 @@ def test_import_from_parquet_handles_user_metrics_and_config_column_collisions(
         "step": 0,
     }
     assert SQLiteStorage.get_logs(footer_bin_project, run="run_1")[0] == {
+        "loss": 7,
+        "timestamp": "2026-01-01T00:00:00+00:00",
+        "step": 0,
+    }
+    assert SQLiteStorage.get_logs(footer_shadow_project, run="run_1")[0] == {
         "loss": 7,
         "timestamp": "2026-01-01T00:00:00+00:00",
         "step": 0,

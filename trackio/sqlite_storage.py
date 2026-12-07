@@ -1499,19 +1499,9 @@ class SQLiteStorage:
                 yield row_idx, value
 
     @staticmethod
-    def _parquet_file_metadata(parquet_file: Any) -> dict[bytes, bytes]:
-        merged: dict[bytes, bytes] = {}
-        file_meta = getattr(parquet_file, "metadata", None)
-        footer_meta = getattr(file_meta, "metadata", None)
-        if footer_meta:
-            merged.update(footer_meta)
-        schema_meta = parquet_file.schema_arrow.metadata
-        if schema_meta:
-            merged.update(schema_meta)
-        return merged
-
-    @staticmethod
-    def _pandas_index_columns(metadata: dict[bytes, bytes] | None) -> set[str]:
+    def _pandas_index_columns_from_metadata(
+        metadata: dict[bytes, bytes] | None,
+    ) -> set[str]:
         if not metadata:
             return set()
         raw_pandas = metadata.get(b"pandas")
@@ -1527,6 +1517,41 @@ class SQLiteStorage:
         if not isinstance(index_cols, list):
             return set()
         return {col for col in index_cols if isinstance(col, str)}
+
+    @staticmethod
+    def _pandas_index_columns(parquet_file: Any) -> set[str]:
+        file_meta = getattr(parquet_file, "metadata", None)
+        footer_meta = getattr(file_meta, "metadata", None)
+        return SQLiteStorage._pandas_index_columns_from_metadata(
+            footer_meta
+        ) | SQLiteStorage._pandas_index_columns_from_metadata(
+            parquet_file.schema_arrow.metadata
+        )
+
+    @staticmethod
+    def _struct_array_to_payloads(
+        struct_arr: Any, pa: Any, pc: Any
+    ) -> list[dict[str, object]]:
+        num_rows = len(struct_arr)
+        payloads: list[dict[str, object]] = [{} for _ in range(num_rows)]
+        if struct_arr.null_count >= num_rows:
+            return payloads
+        valid_struct_rows: set[int] | None = (
+            None
+            if struct_arr.null_count == 0
+            else set(
+                pc.call_function("indices_nonzero", [struct_arr.is_valid()]).to_pylist()
+            )
+        )
+        for field_idx, field in enumerate(struct_arr.type):
+            field_name = field.name
+            child_arr = struct_arr.field(field_idx)
+            for row_idx, value in SQLiteStorage._iter_non_null_column_entries(
+                child_arr, pa, pc
+            ):
+                if valid_struct_rows is None or row_idx in valid_struct_rows:
+                    payloads[row_idx][field_name] = value
+        return payloads
 
     @staticmethod
     def _is_legacy_json_parquet(
@@ -1657,8 +1682,7 @@ class SQLiteStorage:
                     f"Duplicate column names in parquet file {parquet_path}"
                 )
             schema_indices = {name: idx for idx, name in enumerate(schema_names)}
-            file_metadata = SQLiteStorage._parquet_file_metadata(parquet_file)
-            pandas_index_cols = SQLiteStorage._pandas_index_columns(file_metadata)
+            pandas_index_cols = SQLiteStorage._pandas_index_columns(parquet_file)
             is_legacy_json = SQLiteStorage._is_legacy_json_parquet(
                 parquet_file,
                 json_col=json_col,
@@ -1668,6 +1692,16 @@ class SQLiteStorage:
                 pa=pa,
                 batch_size=batch_size,
             )
+            if is_legacy_json:
+                legacy_type = parquet_file.schema_arrow.field(json_col).type
+                if pa.types.is_dictionary(legacy_type):
+                    legacy_type = legacy_type.value_type
+                if pa.types.is_struct(legacy_type):
+                    struct_field_names = [field.name for field in legacy_type]
+                    if len(struct_field_names) != len(set(struct_field_names)):
+                        raise ValueError(
+                            f"Duplicate struct field names in parquet file {parquet_path}"
+                        )
             SQLiteStorage.init_db(project)
             with SQLiteStorage._get_connection(
                 db_path, configure_pragmas=False, row_factory=None
@@ -1691,33 +1725,9 @@ class SQLiteStorage:
                         if pa.types.is_dictionary(json_arr.type):
                             json_arr = json_arr.dictionary_decode()
                         if pa.types.is_struct(json_arr.type):
-                            struct_payloads: list[dict[str, object]] = [
-                                {} for _ in range(num_rows)
-                            ]
-                            if json_arr.null_count < num_rows:
-                                valid_struct_rows: set[int] | None = (
-                                    None
-                                    if json_arr.null_count == 0
-                                    else set(
-                                        pc.call_function(
-                                            "indices_nonzero", [json_arr.is_valid()]
-                                        ).to_pylist()
-                                    )
-                                )
-                                for field_idx, field in enumerate(json_arr.type):
-                                    field_name = field.name
-                                    child_arr = json_arr.field(field_idx)
-                                    for (
-                                        row_idx,
-                                        value,
-                                    ) in SQLiteStorage._iter_non_null_column_entries(
-                                        child_arr, pa, pc
-                                    ):
-                                        if (
-                                            valid_struct_rows is None
-                                            or row_idx in valid_struct_rows
-                                        ):
-                                            struct_payloads[row_idx][field_name] = value
+                            struct_payloads = SQLiteStorage._struct_array_to_payloads(
+                                json_arr, pa, pc
+                            )
                             col_values[json_col] = [
                                 orjson.dumps(serialize_values(payload))
                                 for payload in struct_payloads
