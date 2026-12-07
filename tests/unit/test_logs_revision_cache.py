@@ -2,6 +2,7 @@ import os
 import sqlite3
 import subprocess
 import sys
+import threading
 from contextlib import contextmanager
 from pathlib import Path
 
@@ -676,16 +677,35 @@ def test_streaming_subsampler_boundary_counts_with_non_scalar_rows(
     assert actual == expected
 
 
-def test_replace_project_db_cleans_hot_journal_and_preserves_wal_on_error(
+def test_replace_project_db_quiesces_sidecars_before_replace_and_preserves_wal_on_error(
     temp_dir, tmp_path, monkeypatch
 ):
     project = "replace-sidecar-proj"
     SQLiteStorage.log(project, "r", {"loss": 1.0}, step=0, run_id="id1")
     db_path = SQLiteStorage.get_project_db_path(project)
 
-    # Plant a stale rollback -journal sidecar next to the target DB
+    # Create a real uncheckpointed WAL containing a second committed row (loss=2.0)
+    # that lives only in -wal and not yet in the main .db file.
+    wal_path = Path(str(db_path) + "-wal")
+    shm_path = Path(str(db_path) + "-shm")
     journal_path = Path(str(db_path) + "-journal")
-    journal_path.write_bytes(b"stale-rollback-journal")
+
+    c = sqlite3.connect(db_path)
+    c.execute("PRAGMA journal_mode = WAL")
+    c.execute("PRAGMA wal_autocheckpoint = 0")
+    c.execute(
+        "INSERT INTO metrics (run_id, timestamp, run_name, step, metrics) "
+        "VALUES ('id1', '2099-01-01T00:00:05+00:00', 'r', 1, ?)",
+        (orjson.dumps({"loss": 2.0}).decode(),),
+    )
+    c.commit()
+    db_bytes_before_ckpt = db_path.read_bytes()
+    wal_bytes = wal_path.read_bytes()
+    c.close()
+    # Restore uncheckpointed main DB + WAL to simulate an uncheckpointed WAL on disk
+    db_path.write_bytes(db_bytes_before_ckpt)
+    wal_path.write_bytes(wal_bytes)
+    assert wal_path.exists()
 
     # Build replacement DB
     alt_dir = tmp_path / "alt"
@@ -701,28 +721,292 @@ def test_replace_project_db_cleans_hot_journal_and_preserves_wal_on_error(
         ss.TRACKIO_DIR = orig_ss_dir
         trackio.utils.TRACKIO_DIR = orig_u_dir
 
-    # If os.replace fails, existing WAL sidecar must NOT be deleted beforehand
-    wal_path = Path(str(db_path) + "-wal")
-    wal_path.write_bytes(b"existing-wal")
+    # 1. If os.replace fails after quiescing, existing WAL data must be preserved
+    # intact inside db_path (checkpointed before replace, zero data loss).
     orig_replace = os.replace
 
     def fail_replace(src, dst):
+        # Sidecars must already be gone before os.replace runs
+        assert not wal_path.exists()
+        assert not shm_path.exists()
+        assert not journal_path.exists()
         raise OSError("simulated replace failure")
 
     monkeypatch.setattr(os, "replace", fail_replace)
     with pytest.raises(OSError, match="simulated replace failure"):
         SQLiteStorage.replace_project_db(project, src_db)
-    assert wal_path.exists()
+    assert [
+        r["loss"]
+        for r in SQLiteStorage.get_logs(project, run_id="id1", scalar_only=True)
+    ] == [1.0, 2.0]
 
-    # Successful replace swaps DB and removes stale -wal, -shm, and -journal
-    monkeypatch.setattr(os, "replace", orig_replace)
+    # 2. Plant a real hot rollback journal and verify sidecars are completely
+    # cleared BEFORE os.replace publishes the new DB (so a crash immediately
+    # after os.replace can never expose the new DB beside an old journal).
+    c = sqlite3.connect(db_path)
+    c.execute("PRAGMA journal_mode = DELETE")
+    c.execute("PRAGMA cache_size = 2")
+    c.execute("BEGIN IMMEDIATE")
+    for step_i in range(200):
+        c.execute(
+            "INSERT INTO metrics (run_id, timestamp, run_name, step, metrics) "
+            "VALUES ('id1', '2026-01-01T00:01:00+00:00', 'r', ?, ?)",
+            (10 + step_i, orjson.dumps({"pad": "x" * 1000}).decode()),
+        )
+    hot_journal_bytes = journal_path.read_bytes()
+    dirty_db_bytes = db_path.read_bytes()
+    c.rollback()
+    c.close()
+    db_path.write_bytes(dirty_db_bytes)
+    journal_path.write_bytes(hot_journal_bytes)
+    assert journal_path.exists()
+
+    sidecars_at_replace: dict[str, bool] = {}
+
+    def checking_replace(src, dst):
+        sidecars_at_replace["wal"] = wal_path.exists()
+        sidecars_at_replace["shm"] = shm_path.exists()
+        sidecars_at_replace["journal"] = journal_path.exists()
+        orig_replace(src, dst)
+
+    monkeypatch.setattr(os, "replace", checking_replace)
     SQLiteStorage.replace_project_db(project, src_db)
+    assert sidecars_at_replace == {"wal": False, "shm": False, "journal": False}
     assert not journal_path.exists()
     assert not wal_path.exists()
+    assert not shm_path.exists()
     assert [
         r["loss"]
         for r in SQLiteStorage.get_logs(project, run_id="id1", scalar_only=True)
     ] == [42.0]
+
+
+def test_replace_project_db_rejects_when_active_wal_reader_blocks_checkpoint(
+    temp_dir, tmp_path, monkeypatch
+):
+    project = "replace-active-wal-reader"
+    SQLiteStorage.log(project, "r", {"loss": 1.0}, step=0, run_id="id1")
+    db_path = SQLiteStorage.get_project_db_path(project)
+
+    alt_dir = tmp_path / "alt-busy"
+    alt_dir.mkdir()
+    orig_ss_dir = ss.TRACKIO_DIR
+    orig_u_dir = trackio.utils.TRACKIO_DIR
+    try:
+        ss.TRACKIO_DIR = alt_dir
+        trackio.utils.TRACKIO_DIR = alt_dir
+        SQLiteStorage.log(project, "r", {"loss": 99.0}, step=0, run_id="id1")
+        src_db = SQLiteStorage.get_project_db_path(project)
+    finally:
+        ss.TRACKIO_DIR = orig_ss_dir
+        trackio.utils.TRACKIO_DIR = orig_u_dir
+
+    orig_quiesce = SQLiteStorage._quiesce_db_for_replace
+    monkeypatch.setattr(
+        SQLiteStorage,
+        "_quiesce_db_for_replace",
+        staticmethod(lambda path, timeout=0.05: orig_quiesce(path, timeout=0.05)),
+    )
+
+    # Hold an active WAL read snapshot while another write sits in -wal
+    reader = sqlite3.connect(db_path)
+    try:
+        reader.execute("PRAGMA journal_mode = WAL")
+        reader.execute("BEGIN")
+        reader.execute("SELECT COUNT(*) FROM metrics").fetchall()
+        SQLiteStorage.log(project, "r", {"loss": 2.0}, step=1, run_id="id1")
+
+        # replace_project_db must refuse instead of unlinking live WAL or exposing mismatched files
+        with pytest.raises(sqlite3.OperationalError):
+            SQLiteStorage.replace_project_db(project, src_db)
+    finally:
+        reader.rollback()
+        reader.close()
+
+    # Old DB and its WAL row remain completely intact
+    assert [
+        r["loss"]
+        for r in SQLiteStorage.get_logs(project, run_id="id1", scalar_only=True)
+    ] == [1.0, 2.0]
+
+
+def test_spaces_persistent_conn_recovers_from_toctou_rename_during_open(
+    temp_dir, tmp_path, monkeypatch
+):
+    monkeypatch.setenv("SYSTEM", "spaces")
+    monkeypatch.delenv("TRACKIO_DISABLE_LOGS_CACHE", raising=False)
+    project = "toctou-rename-spaces"
+    try:
+        SQLiteStorage.log(project, "r", {"loss": 1.0}, step=0, run_id="id1")
+        db_path = SQLiteStorage.get_project_db_path(project)
+        # Prime cache and then close persistent conn so the next read opens fresh
+        assert [
+            r["loss"]
+            for r in SQLiteStorage.get_logs(project, run_id="id1", scalar_only=True)
+        ] == [1.0]
+        ss._close_persistent_connection(db_path)
+
+        # Build replacement DB at a separate path
+        alt_dir = tmp_path / "toctou-ext"
+        alt_dir.mkdir()
+        orig_ss_dir = ss.TRACKIO_DIR
+        orig_u_dir = trackio.utils.TRACKIO_DIR
+        try:
+            ss.TRACKIO_DIR = alt_dir
+            trackio.utils.TRACKIO_DIR = alt_dir
+            SQLiteStorage.log(project, "r", {"loss": 77.0}, step=0, run_id="id1")
+            src_db = SQLiteStorage.get_project_db_path(project)
+            ss._close_persistent_connection(src_db)
+        finally:
+            ss.TRACKIO_DIR = orig_ss_dir
+            trackio.utils.TRACKIO_DIR = orig_u_dir
+
+        # Simulate external os.replace landing immediately AFTER sqlite3.connect
+        # opens the old inode A, before _get_or_create_persistent_conn records
+        # the pathname's file identity.
+        orig_connect = sqlite3.connect
+        replaced_once = {"done": False}
+
+        def racing_connect(target, *args, **kwargs):
+            conn = orig_connect(target, *args, **kwargs)
+            if not replaced_once["done"] and db_path.name in str(target):
+                replaced_once["done"] = True
+                os.replace(src_db, db_path)
+            return conn
+
+        monkeypatch.setattr(sqlite3, "connect", racing_connect)
+
+        # Must detect before/after inode mismatch, discard old inode A handle,
+        # reopen inode B, and serve the new DB on both first and subsequent reads.
+        assert [
+            r["loss"]
+            for r in SQLiteStorage.get_logs(project, run_id="id1", scalar_only=True)
+        ] == [77.0]
+        assert [
+            r["loss"]
+            for r in SQLiteStorage.get_logs(project, run_id="id1", scalar_only=True)
+        ] == [77.0]
+        assert replaced_once["done"] is True
+    finally:
+        ss._close_all_persistent_connections()
+
+
+def test_queued_read_does_not_recreate_deleted_project_on_spaces(temp_dir, monkeypatch):
+    monkeypatch.setenv("SYSTEM", "spaces")
+    monkeypatch.delenv("TRACKIO_DISABLE_LOGS_CACHE", raising=False)
+    project = "queued-delete-spaces"
+    try:
+        SQLiteStorage.log(project, "r", {"loss": 1.0}, step=0, run_id="id1")
+        SQLiteStorage.bulk_log_system(project, "r", [{"gpu/util": 50.0}], run_id="id1")
+        db_path = SQLiteStorage.get_project_db_path(project)
+
+        # Hold _get_db_access_lock to simulate delete_project_db_files in progress
+        # while queued readers have already passed any pre-lock db_path.exists().
+        access_lock = ss._get_db_access_lock(db_path)
+        all_queued = threading.Event()
+        queued_count = {"n": 0}
+        count_lock = threading.Lock()
+        orig_get_conn = SQLiteStorage._get_connection
+
+        @contextmanager
+        def signaling_get_conn(*args, **kwargs):
+            with count_lock:
+                queued_count["n"] += 1
+                if queued_count["n"] == 4:
+                    all_queued.set()
+            with orig_get_conn(*args, **kwargs) as conn:
+                yield conn
+
+        monkeypatch.setattr(
+            SQLiteStorage, "_get_connection", staticmethod(signaling_get_conn)
+        )
+
+        results: dict[str, object] = {}
+        errors: list[BaseException] = []
+
+        def read_logs():
+            try:
+                results["logs"] = SQLiteStorage.get_logs(
+                    project, run_id="id1", scalar_only=True
+                )
+            except BaseException as exc:
+                errors.append(exc)
+
+        def read_batch():
+            try:
+                results["batch"] = SQLiteStorage.get_logs_batch(
+                    project, [{"run": "r", "run_id": "id1"}], scalar_only=True
+                )
+            except BaseException as exc:
+                errors.append(exc)
+
+        def read_sys():
+            try:
+                results["sys"] = SQLiteStorage.get_system_logs(project, run_id="id1")
+            except BaseException as exc:
+                errors.append(exc)
+
+        def read_sys_batch():
+            try:
+                results["sys_batch"] = SQLiteStorage.get_system_logs_batch(
+                    project, [{"run": "r", "run_id": "id1"}]
+                )
+            except BaseException as exc:
+                errors.append(exc)
+
+        with access_lock:
+            threads = [
+                threading.Thread(target=read_logs),
+                threading.Thread(target=read_batch),
+                threading.Thread(target=read_sys),
+                threading.Thread(target=read_sys_batch),
+            ]
+            for t in threads:
+                t.start()
+            assert all_queued.wait(timeout=5.0)
+            # Perform deletion while readers are queued on access_lock
+            ss._close_persistent_connection(db_path)
+            db_path.unlink()
+            SQLiteStorage._cleanup_db_sidecars(db_path)
+            ss._invalidate_db_caches(db_path, project=project)
+
+        for t in threads:
+            t.join(timeout=5.0)
+            assert not t.is_alive()
+
+        assert errors == []
+        assert results["logs"] == []
+        assert results["batch"] == [{"run": "r", "run_id": "id1", "logs": []}]
+        assert results["sys"] == []
+        assert results["sys_batch"] == [{"run": "r", "run_id": "id1", "logs": []}]
+        assert not db_path.exists()
+    finally:
+        ss._close_all_persistent_connections()
+
+
+def test_concurrent_unlink_does_not_recreate_deleted_project_locally(
+    temp_dir, monkeypatch
+):
+    monkeypatch.delenv("SYSTEM", raising=False)
+    project = "local-unlink-race"
+    SQLiteStorage.log(project, "r", {"loss": 1.0}, step=0, run_id="id1")
+    db_path = SQLiteStorage.get_project_db_path(project)
+
+    orig_get_conn = SQLiteStorage._get_connection
+
+    @contextmanager
+    def unlinking_get_conn(path, *args, **kwargs):
+        if path == db_path and db_path.exists():
+            db_path.unlink()
+        with orig_get_conn(path, *args, **kwargs) as conn:
+            yield conn
+
+    monkeypatch.setattr(
+        SQLiteStorage, "_get_connection", staticmethod(unlinking_get_conn)
+    )
+
+    assert SQLiteStorage.get_logs(project, run_id="id1", scalar_only=True) == []
+    assert not db_path.exists()
 
 
 def test_spaces_persistent_conn_reopens_after_external_rename(

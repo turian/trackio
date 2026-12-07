@@ -155,47 +155,117 @@ def _get_db_access_lock(db_path: Path) -> Lock:
         return _db_access_locks[key]
 
 
+def _sqlite_uri_for_path(db_path: Path, mode: str) -> str:
+    return f"{Path(os.path.abspath(db_path)).as_uri()}?mode={mode}"
+
+
 def _get_or_create_persistent_conn(
-    db_path: Path, timeout: float = 30.0
+    db_path: Path, timeout: float = 30.0, *, must_exist: bool = False
 ) -> sqlite3.Connection:
     key = str(db_path)
-    current_file_id = _db_file_identity(db_path)
     replaced_on_disk = False
-    with _persistent_lock:
-        conn = _persistent_connections.get(key)
-        if conn is not None:
-            cached_file_id = _persistent_connection_file_ids.get(key)
-            if (
-                current_file_id is not None
-                and cached_file_id is not None
-                and cached_file_id != current_file_id
-            ):
-                replaced_on_disk = True
-                try:
-                    conn.close()
-                except sqlite3.Error:
-                    pass
-                _persistent_connections.pop(key, None)
-                _persistent_connection_file_ids.pop(key, None)
-            else:
-                try:
-                    conn.execute("SELECT 1")
-                    return conn
-                except sqlite3.Error:
+    try:
+        with _persistent_lock:
+            current_file_id = _db_file_identity(db_path)
+            conn = _persistent_connections.get(key)
+            if must_exist and current_file_id is None:
+                if conn is not None:
+                    replaced_on_disk = True
                     try:
                         conn.close()
                     except sqlite3.Error:
                         pass
                     _persistent_connections.pop(key, None)
                     _persistent_connection_file_ids.pop(key, None)
-        conn = sqlite3.connect(str(db_path), timeout=timeout, check_same_thread=False)
-        _configure_sqlite_pragmas(conn)
-        conn.execute("SELECT 1")
-        _persistent_connections[key] = conn
-        _persistent_connection_file_ids[key] = _db_file_identity(db_path)
-    if replaced_on_disk:
-        _invalidate_db_caches(db_path)
-    return conn
+                raise FileNotFoundError(str(db_path))
+            if conn is not None:
+                cached_file_id = _persistent_connection_file_ids.get(key)
+                if cached_file_id is None or cached_file_id != current_file_id:
+                    replaced_on_disk = True
+                    try:
+                        conn.close()
+                    except sqlite3.Error:
+                        pass
+                    _persistent_connections.pop(key, None)
+                    _persistent_connection_file_ids.pop(key, None)
+                else:
+                    try:
+                        conn.execute("SELECT 1")
+                        return conn
+                    except sqlite3.Error:
+                        try:
+                            conn.close()
+                        except sqlite3.Error:
+                            pass
+                        _persistent_connections.pop(key, None)
+                        _persistent_connection_file_ids.pop(key, None)
+
+            # Verify pathname identity before AND after sqlite3.connect so a
+            # concurrent external rename landing right after connect cannot
+            # record the new inode against a handle still pinned to the old one.
+            max_attempts = 5
+            verified_conn: sqlite3.Connection | None = None
+            verified_file_id: tuple[int, int] | None = None
+            for attempt in range(max_attempts):
+                file_id_before = _db_file_identity(db_path)
+                if must_exist and file_id_before is None:
+                    raise FileNotFoundError(str(db_path))
+                if must_exist:
+                    try:
+                        conn = sqlite3.connect(
+                            _sqlite_uri_for_path(db_path, "rw"),
+                            timeout=timeout,
+                            check_same_thread=False,
+                            uri=True,
+                        )
+                    except sqlite3.OperationalError:
+                        if not db_path.exists():
+                            raise FileNotFoundError(str(db_path)) from None
+                        raise
+                else:
+                    conn = sqlite3.connect(
+                        str(db_path), timeout=timeout, check_same_thread=False
+                    )
+                try:
+                    _configure_sqlite_pragmas(conn)
+                    conn.execute("SELECT 1")
+                    file_id_after = _db_file_identity(db_path)
+                except BaseException:
+                    try:
+                        conn.close()
+                    except sqlite3.Error:
+                        pass
+                    raise
+                if file_id_before is not None and file_id_before == file_id_after:
+                    verified_conn = conn
+                    verified_file_id = file_id_after
+                    break
+                if must_exist and file_id_after is None:
+                    replaced_on_disk = True
+                    try:
+                        conn.close()
+                    except sqlite3.Error:
+                        pass
+                    raise FileNotFoundError(str(db_path))
+                if file_id_before is not None and file_id_before != file_id_after:
+                    replaced_on_disk = True
+                if attempt < max_attempts - 1:
+                    try:
+                        conn.close()
+                    except sqlite3.Error:
+                        pass
+                else:
+                    # Leave cached file_id as None so the next call re-verifies
+                    # and reopens rather than sticking to an unverified inode.
+                    verified_conn = conn
+                    verified_file_id = None
+            assert verified_conn is not None
+            _persistent_connections[key] = verified_conn
+            _persistent_connection_file_ids[key] = verified_file_id
+            return verified_conn
+    finally:
+        if replaced_on_disk:
+            _invalidate_db_caches(db_path)
 
 
 def _close_persistent_connection(db_path: Path) -> None:
@@ -826,6 +896,8 @@ class SQLiteStorage:
         timeout: float = 30.0,
         configure_pragmas: bool = True,
         row_factory=sqlite3.Row,
+        must_exist: bool = False,
+        read_only: bool = False,
     ) -> Generator[sqlite3.Connection, None, None]:
         if on_spaces():
             # On Spaces, all callers share a single persistent connection
@@ -835,7 +907,9 @@ class SQLiteStorage:
             access_lock = _get_db_access_lock(db_path)
             access_lock.acquire()
             try:
-                conn = _get_or_create_persistent_conn(db_path, timeout=timeout)
+                conn = _get_or_create_persistent_conn(
+                    db_path, timeout=timeout, must_exist=must_exist
+                )
                 conn.row_factory = row_factory
                 changes_before = conn.total_changes
                 try:
@@ -847,9 +921,24 @@ class SQLiteStorage:
             finally:
                 access_lock.release()
         else:
-            conn = sqlite3.connect(str(db_path), timeout=timeout)
+            if must_exist and not db_path.exists():
+                raise FileNotFoundError(str(db_path))
+            if must_exist:
+                mode = "ro" if read_only else "rw"
+                try:
+                    conn = sqlite3.connect(
+                        _sqlite_uri_for_path(db_path, mode),
+                        timeout=timeout,
+                        uri=True,
+                    )
+                except sqlite3.OperationalError:
+                    if not db_path.exists():
+                        raise FileNotFoundError(str(db_path)) from None
+                    raise
+            else:
+                conn = sqlite3.connect(str(db_path), timeout=timeout)
             try:
-                if configure_pragmas:
+                if configure_pragmas and not read_only:
                     _configure_sqlite_pragmas(conn)
                 if row_factory is not None:
                     conn.row_factory = row_factory
@@ -1316,15 +1405,46 @@ class SQLiteStorage:
         return _RUN_REVISIONS_REQUIRED_OBJECTS.issubset(found)
 
     @staticmethod
-    def _cleanup_db_sidecars(db_path: Path) -> None:
+    def _cleanup_db_sidecars(db_path: Path, *, ignore_errors: bool = True) -> None:
         """Remove leftover -wal/-shm/-journal files for a DB basename."""
         for suffix in ("-wal", "-shm", "-journal"):
             sidecar = Path(str(db_path) + suffix)
             try:
-                if sidecar.exists():
-                    sidecar.unlink()
-            except Exception:
-                pass
+                sidecar.unlink(missing_ok=True)
+            except OSError:
+                if not ignore_errors:
+                    raise
+
+    @staticmethod
+    def _quiesce_db_for_replace(db_path: Path, timeout: float = 30.0) -> None:
+        """Checkpoint WAL and switch existing DB to DELETE mode before os.replace.
+
+        Folds any committed WAL frames into db_path and recovers any hot rollback
+        journal so no live sidecar files exist when os.replace publishes the
+        replacement DB. A failed os.replace preserves the existing DB intact, and
+        a crash after os.replace cannot pair the new DB with an old sidecar.
+        """
+        if db_path.exists():
+            conn = sqlite3.connect(str(db_path), timeout=timeout)
+            try:
+                conn.execute("SELECT 1 FROM sqlite_master LIMIT 1").fetchall()
+                ckpt = conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
+                if ckpt is not None:
+                    busy, log_frames, ckpt_frames = ckpt
+                    if busy or (log_frames > 0 and ckpt_frames < log_frames):
+                        raise sqlite3.OperationalError(
+                            f"Cannot replace {db_path}: active WAL reader blocked checkpoint"
+                        )
+                mode_row = conn.execute("PRAGMA journal_mode = DELETE").fetchone()
+                mode = (mode_row[0] if mode_row else "").lower()
+                if mode != "delete":
+                    raise sqlite3.OperationalError(
+                        f"Cannot replace {db_path}: failed to switch journal_mode to DELETE "
+                        f"(got {mode!r})"
+                    )
+            finally:
+                conn.close()
+        SQLiteStorage._cleanup_db_sidecars(db_path, ignore_errors=False)
 
     @staticmethod
     def replace_project_db(project: str, source_path: str | Path) -> Path:
@@ -1339,10 +1459,12 @@ class SQLiteStorage:
                 )
                 tmp_path = Path(tmp_name)
                 try:
-                    os.close(tmp_fd)
-                    shutil.copyfile(source_path, tmp_path)
+                    with os.fdopen(tmp_fd, "wb") as dst, open(source_path, "rb") as src:
+                        shutil.copyfileobj(src, dst)
+                        dst.flush()
+                        os.fsync(dst.fileno())
+                    SQLiteStorage._quiesce_db_for_replace(db_path)
                     os.replace(tmp_path, db_path)
-                    SQLiteStorage._cleanup_db_sidecars(db_path)
                 except BaseException:
                     try:
                         tmp_path.unlink(missing_ok=True)
@@ -2805,7 +2927,12 @@ class SQLiteStorage:
             return cached
 
         try:
-            with SQLiteStorage._get_connection(db_path) as conn:
+            with SQLiteStorage._get_connection(
+                db_path,
+                configure_pragmas=False,
+                must_exist=True,
+                read_only=True,
+            ) as conn:
                 cursor = conn.cursor()
                 run_identity = SQLiteStorage._resolve_run_identity(
                     conn, run_name=run, run_id=run_id, table="system_metrics"
@@ -2817,6 +2944,8 @@ class SQLiteStorage:
                         cursor, run_identity, max_points
                     )
                 _system_logs_read_cache_put(db_path, cache_key, logs)
+        except FileNotFoundError:
+            return []
         except sqlite3.OperationalError as e:
             if "no such table: system_metrics" in str(e):
                 return []
@@ -2845,7 +2974,12 @@ class SQLiteStorage:
 
         out: list[dict[str, Any]] = []
         try:
-            with SQLiteStorage._get_connection(db_path) as conn:
+            with SQLiteStorage._get_connection(
+                db_path,
+                configure_pragmas=False,
+                must_exist=True,
+                read_only=True,
+            ) as conn:
                 cursor = conn.cursor()
                 for r in runs:
                     run = r.get("run")
@@ -2880,6 +3014,15 @@ class SQLiteStorage:
                             "logs": [{**d} for d in logs],
                         }
                     )
+        except FileNotFoundError:
+            return [
+                {
+                    "run": r.get("run"),
+                    "run_id": r.get("run_id"),
+                    "logs": [],
+                }
+                for r in runs
+            ]
         except sqlite3.OperationalError as e:
             if "no such table: system_metrics" in str(e):
                 return [
@@ -3398,7 +3541,11 @@ class SQLiteStorage:
         results: list[list[dict[str, Any]]] = [[] for _ in run_specs]
         try:
             with SQLiteStorage._get_connection(
-                db_path, configure_pragmas=False, row_factory=None
+                db_path,
+                configure_pragmas=False,
+                row_factory=None,
+                must_exist=True,
+                read_only=True,
             ) as conn:
                 if not on_spaces():
                     conn.execute("PRAGMA cache_size = -20000")
@@ -3530,6 +3677,8 @@ class SQLiteStorage:
                             )
                             fetched_in_batch[identity] = logs
                             results[index] = _clone_log_rows(logs)
+        except FileNotFoundError:
+            return [[] for _ in run_specs]
         except sqlite3.OperationalError as e:
             if "no such table: metrics" in str(e):
                 return [[] for _ in run_specs]
