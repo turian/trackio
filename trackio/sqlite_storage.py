@@ -1499,6 +1499,24 @@ class SQLiteStorage:
                 yield row_idx, value
 
     @staticmethod
+    def _pandas_index_columns(metadata: dict[bytes, bytes] | None) -> set[str]:
+        if not metadata:
+            return set()
+        raw_pandas = metadata.get(b"pandas")
+        if not raw_pandas:
+            return set()
+        try:
+            parsed = orjson.loads(raw_pandas)
+        except orjson.JSONDecodeError:
+            return set()
+        if not isinstance(parsed, dict):
+            return set()
+        index_cols = parsed.get("index_columns")
+        if not isinstance(index_cols, list):
+            return set()
+        return {col for col in index_cols if isinstance(col, str)}
+
+    @staticmethod
     def _is_legacy_json_parquet(
         parquet_file: Any,
         *,
@@ -1513,9 +1531,14 @@ class SQLiteStorage:
         if json_col not in schema_names:
             return False
         # Legacy unflattened Parquet files were exported directly from SQLite tables,
-        # so they contain only structural columns plus the single JSON column.
+        # so they contain only structural columns (plus any pandas-serialized index
+        # columns) alongside the single JSON column.
+        pandas_index_cols = SQLiteStorage._pandas_index_columns(schema.metadata)
         if any(
-            name not in structural_set and name != json_col for name in schema_names
+            name not in structural_set
+            and name != json_col
+            and name not in pandas_index_cols
+            for name in schema_names
         ):
             return False
 
@@ -1538,7 +1561,12 @@ class SQLiteStorage:
         # Flattened exports place expanded payload keys after all structural columns,
         # whereas SQLite table order puts `metrics`/`config` before trailing columns
         # (`log_id`/`space_id` or `created_at`).
-        has_flattened_order = any(
+        all_structural_precede = all(
+            idx < json_col_idx
+            for idx, name in enumerate(schema_names)
+            if name in structural_set
+        )
+        has_flattened_order = all_structural_precede and any(
             idx < json_col_idx and name in trailing_structural_cols
             for idx, name in enumerate(schema_names)
         )

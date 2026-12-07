@@ -2132,3 +2132,102 @@ def test_import_from_parquet_handles_user_metrics_and_config_column_collisions(
     assert SQLiteStorage.get_run_config(flattened_struct_project, "run_1") == {
         "config": {"lr": 0.01}
     }
+
+    # Legacy column with a structural column still following it (`log_id, metrics,
+    # space_id`) must NOT be misclassified as flattened writer order.
+    interleaved_str_project = "proj_legacy_interleaved_str"
+    pq.write_table(
+        pa.table(
+            {
+                "id": pa.array([1], type=pa.int64()),
+                "run_id": pa.array(["rid_1"], type=pa.string()),
+                "timestamp": pa.array(["2026-01-01T00:00:00+00:00"], type=pa.string()),
+                "run_name": pa.array(["run_1"], type=pa.string()),
+                "step": pa.array([0], type=pa.int64()),
+                "log_id": pa.array([None], type=pa.string()),
+                "metrics": pa.array(['{"loss":7}'], type=pa.string()),
+                "space_id": pa.array([None], type=pa.string()),
+            }
+        ),
+        Path(temp_dir) / f"{interleaved_str_project}.parquet",
+    )
+    interleaved_struct_project = "proj_legacy_interleaved_struct"
+    pq.write_table(
+        pa.table(
+            {
+                "id": pa.array([1], type=pa.int64()),
+                "run_id": pa.array(["rid_1"], type=pa.string()),
+                "timestamp": pa.array(["2026-01-01T00:00:00+00:00"], type=pa.string()),
+                "run_name": pa.array(["run_1"], type=pa.string()),
+                "step": pa.array([0], type=pa.int64()),
+                "log_id": pa.array([None], type=pa.string()),
+                "metrics": pa.array(
+                    [{"loss": 7}], type=pa.struct([("loss", pa.int64())])
+                ),
+                "space_id": pa.array([None], type=pa.string()),
+            }
+        ),
+        Path(temp_dir) / f"{interleaved_struct_project}.parquet",
+    )
+
+    # Pandas-declared index columns (`__index_level_0__`) do not count as user
+    # sibling payload columns, while a genuine user sibling column still does.
+    pandas_meta = {b"pandas": orjson.dumps({"index_columns": ["__index_level_0__"]})}
+    pandas_bin_project = "proj_legacy_pandas_index_bin"
+    pq.write_table(
+        pa.table(
+            {
+                "id": pa.array([1], type=pa.int64()),
+                "run_id": pa.array(["rid_1"], type=pa.string()),
+                "timestamp": pa.array(["2026-01-01T00:00:00+00:00"], type=pa.string()),
+                "run_name": pa.array(["run_1"], type=pa.string()),
+                "step": pa.array([0], type=pa.int64()),
+                "metrics": pa.array([b'{"loss":7}'], type=pa.binary()),
+                "__index_level_0__": pa.array([3], type=pa.int64()),
+            }
+        ).replace_schema_metadata(pandas_meta),
+        Path(temp_dir) / f"{pandas_bin_project}.parquet",
+    )
+    pandas_json_project = "proj_legacy_pandas_index_json"
+    pq.write_table(
+        pa.table(
+            {
+                "id": pa.array([1], type=pa.int64()),
+                "run_id": pa.array(["rid_1"], type=pa.string()),
+                "timestamp": pa.array(["2026-01-01T00:00:00+00:00"], type=pa.string()),
+                "run_name": pa.array(["run_1"], type=pa.string()),
+                "step": pa.array([0], type=pa.int64()),
+                "metrics": pa.array(['{"loss":7}'], type=pa.json_()),
+                "__index_level_0__": pa.array([3], type=pa.int64()),
+            }
+        ).replace_schema_metadata(pandas_meta),
+        Path(temp_dir) / f"{pandas_json_project}.parquet",
+    )
+    pandas_sibling_control_project = "proj_pandas_index_with_sibling"
+    pq.write_table(
+        pa.table(
+            {
+                "id": pa.array([1], type=pa.int64()),
+                "run_id": pa.array(["rid_1"], type=pa.string()),
+                "timestamp": pa.array(["2026-01-01T00:00:00+00:00"], type=pa.string()),
+                "run_name": pa.array(["run_1"], type=pa.string()),
+                "step": pa.array([0], type=pa.int64()),
+                "metrics": pa.array(['{"loss":7}'], type=pa.string()),
+                "acc": pa.array([0.9], type=pa.float64()),
+                "__index_level_0__": pa.array([3], type=pa.int64()),
+            }
+        ).replace_schema_metadata(pandas_meta),
+        Path(temp_dir) / f"{pandas_sibling_control_project}.parquet",
+    )
+
+    SQLiteStorage.import_from_parquet()
+
+    assert SQLiteStorage.get_logs(interleaved_str_project, run="run_1")[0]["loss"] == 7
+    assert (
+        SQLiteStorage.get_logs(interleaved_struct_project, run="run_1")[0]["loss"] == 7
+    )
+    assert SQLiteStorage.get_logs(pandas_bin_project, run="run_1")[0]["loss"] == 7
+    assert SQLiteStorage.get_logs(pandas_json_project, run="run_1")[0]["loss"] == 7
+    control_log = SQLiteStorage.get_logs(pandas_sibling_control_project, run="run_1")[0]
+    assert control_log["metrics"] == '{"loss":7}'
+    assert control_log["acc"] == 0.9
