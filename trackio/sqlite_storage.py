@@ -704,6 +704,8 @@ class SQLiteStorage:
         db_path = SQLiteStorage.get_project_db_path(project)
         db_path.parent.mkdir(parents=True, exist_ok=True)
         with SQLiteStorage._get_process_lock(project):
+            if not db_path.exists():
+                SQLiteStorage._cleanup_wal_sidecars(db_path)
             with SQLiteStorage._get_connection(db_path, row_factory=None) as conn:
                 cursor = conn.cursor()
                 cursor.execute(
@@ -1502,6 +1504,7 @@ class SQLiteStorage:
         *,
         json_col: str,
         structural_set: set[str],
+        columns: list[str],
         pa: Any,
         batch_size: int = 16384,
     ) -> bool:
@@ -1515,9 +1518,24 @@ class SQLiteStorage:
             name not in structural_set and name != json_col for name in schema_names
         ):
             return False
+        # Flattened exports place expanded payload keys after all structural columns,
+        # whereas SQLite table order puts `metrics`/`config` before trailing columns
+        # (`log_id`/`space_id` or `created_at`).
+        json_col_idx = schema_names.index(json_col)
+        trailing_structural_cols = set(columns[columns.index(json_col) + 1 :])
+        if any(
+            idx < json_col_idx and name in trailing_structural_cols
+            for idx, name in enumerate(schema_names)
+        ):
+            return False
         col_type = schema.field(json_col).type
         if pa.types.is_dictionary(col_type):
             col_type = col_type.value_type
+        if (
+            isinstance(col_type, pa.BaseExtensionType)
+            and col_type.extension_name == "arrow.json"
+        ):
+            col_type = col_type.storage_type
         if pa.types.is_null(col_type):
             return True
         is_string_or_binary = (
@@ -1526,6 +1544,7 @@ class SQLiteStorage:
             or getattr(pa.types, "is_string_view", lambda _: False)(col_type)
             or pa.types.is_binary(col_type)
             or pa.types.is_large_binary(col_type)
+            or pa.types.is_fixed_size_binary(col_type)
             or getattr(pa.types, "is_binary_view", lambda _: False)(col_type)
         )
         if not is_string_or_binary:
@@ -1585,11 +1604,10 @@ class SQLiteStorage:
                 parquet_file,
                 json_col=json_col,
                 structural_set=structural_set,
+                columns=columns,
                 pa=pa,
                 batch_size=batch_size,
             )
-            if not db_path.exists():
-                SQLiteStorage._cleanup_wal_sidecars(db_path)
             SQLiteStorage.init_db(project)
             with SQLiteStorage._get_connection(
                 db_path, configure_pragmas=False, row_factory=None
@@ -2059,8 +2077,6 @@ class SQLiteStorage:
             parquet_path = TRACKIO_DIR / pq_name
             db_path = TRACKIO_DIR / f"{project_name}{DB_EXT}"
             rows = SQLiteStorage._read_parquet_rows(parquet_path)
-            if not db_path.exists():
-                SQLiteStorage._cleanup_wal_sidecars(db_path)
             SQLiteStorage.init_db(project_name)
             SQLiteStorage._replace_table_rows(db_path, table, rows, columns)
 

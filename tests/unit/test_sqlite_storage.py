@@ -1784,6 +1784,35 @@ def test_import_from_parquet_preserves_uncheckpointed_wal_row_on_invalid_parquet
     assert wal_logs_after_rollback[0]["step"] == 2
     assert wal_logs_after_rollback[0]["loss"] == 3.5
 
+    # Clean up rollback_parquet_path and verify fresh import with orphan -wal/-shm
+    # sidecars (no main .db file) succeeds cleanly and reads back imported rows.
+    os.unlink(rollback_parquet_path)
+    orphan_project = "proj_orphan_sidecars"
+    orphan_db_path = SQLiteStorage.get_project_db_path(orphan_project)
+    assert not orphan_db_path.exists()
+    Path(str(orphan_db_path) + "-wal").write_bytes(b"corrupt-orphan-wal")
+    Path(str(orphan_db_path) + "-shm").write_bytes(b"corrupt-orphan-shm")
+    orphan_parquet_path = Path(temp_dir) / f"{orphan_project}.parquet"
+    pq.write_table(
+        pa.table(
+            {
+                "id": pa.array([1], type=pa.int64()),
+                "run_id": pa.array(["orphan_rid"], type=pa.string()),
+                "timestamp": pa.array(["2026-01-01T00:00:00+00:00"], type=pa.string()),
+                "run_name": pa.array(["orphan_run"], type=pa.string()),
+                "step": pa.array([0], type=pa.int64()),
+                "loss": pa.array([0.42], type=pa.float64()),
+            }
+        ),
+        orphan_parquet_path,
+    )
+
+    SQLiteStorage.import_from_parquet()
+
+    orphan_logs = SQLiteStorage.get_logs(orphan_project, run="orphan_run")
+    assert len(orphan_logs) == 1
+    assert orphan_logs[0]["loss"] == 0.42
+
 
 def test_import_from_parquet_handles_user_metrics_and_config_column_collisions(
     temp_dir, monkeypatch
@@ -1892,8 +1921,17 @@ def test_import_from_parquet_handles_user_metrics_and_config_column_collisions(
         config={"config": "baseline"},
         run_id="rid_1",
     )
+    solo_json_str_project = "proj_solo_metrics_json_str"
+    SQLiteStorage.bulk_log(
+        solo_json_str_project,
+        "run_1",
+        [{"metrics": '{"loss": 1}'}],
+        steps=[0],
+        config={"config": '{"lr": 1}'},
+        run_id="rid_1",
+    )
     SQLiteStorage.export_to_parquet()
-    for p in (solo_num_project, solo_str_project):
+    for p in (solo_num_project, solo_str_project, solo_json_str_project):
         os.unlink(SQLiteStorage.get_project_db_path(p))
 
     SQLiteStorage.import_from_parquet()
@@ -1907,9 +1945,20 @@ def test_import_from_parquet_handles_user_metrics_and_config_column_collisions(
     assert SQLiteStorage.get_run_config(solo_str_project, "run_1") == {
         "config": "baseline"
     }
+    # Writer column order places flattened `metrics`/`config` after trailing
+    # structural columns (`log_id`/`space_id`, `created_at`), so even JSON-looking
+    # user strings round-trip without being unpacked into top-level keys.
+    assert (
+        SQLiteStorage.get_logs(solo_json_str_project, run="run_1")[0]["metrics"]
+        == '{"loss": 1}'
+    )
+    assert SQLiteStorage.get_run_config(solo_json_str_project, "run_1") == {
+        "config": '{"lr": 1}'
+    }
 
-    # True legacy unflattened JSON columns (bytes/str JSON objects with no
-    # sibling payload columns) still import properly for both metrics and configs.
+    # True legacy unflattened JSON columns (bytes, fixed_size_binary, arrow.json,
+    # and str JSON objects with no sibling payload columns and legacy column order)
+    # still import properly for both metrics and configs.
     legacy_project = "proj_legacy_unflattened_bytes"
     pq.write_table(
         pa.table(
@@ -1939,6 +1988,34 @@ def test_import_from_parquet_handles_user_metrics_and_config_column_collisions(
         ),
         Path(temp_dir) / f"{legacy_project}_configs.parquet",
     )
+    legacy_fixed_bin_project = "proj_legacy_fixed_binary"
+    pq.write_table(
+        pa.table(
+            {
+                "id": pa.array([1], type=pa.int64()),
+                "run_id": pa.array(["rid_1"], type=pa.string()),
+                "timestamp": pa.array(["2026-01-01T00:00:00+00:00"], type=pa.string()),
+                "run_name": pa.array(["run_1"], type=pa.string()),
+                "step": pa.array([0], type=pa.int64()),
+                "metrics": pa.array([b'{"loss":7}'], type=pa.binary(10)),
+            }
+        ),
+        Path(temp_dir) / f"{legacy_fixed_bin_project}.parquet",
+    )
+    legacy_arrow_json_project = "proj_legacy_arrow_json"
+    pq.write_table(
+        pa.table(
+            {
+                "id": pa.array([1], type=pa.int64()),
+                "run_id": pa.array(["rid_1"], type=pa.string()),
+                "timestamp": pa.array(["2026-01-01T00:00:00+00:00"], type=pa.string()),
+                "run_name": pa.array(["run_1"], type=pa.string()),
+                "step": pa.array([0], type=pa.int64()),
+                "metrics": pa.array(['{"loss":7}'], type=pa.json_()),
+            }
+        ),
+        Path(temp_dir) / f"{legacy_arrow_json_project}.parquet",
+    )
 
     SQLiteStorage.import_from_parquet()
 
@@ -1947,3 +2024,7 @@ def test_import_from_parquet_handles_user_metrics_and_config_column_collisions(
     assert legacy_logs[0]["loss"] == 0.25
     assert set(legacy_logs[1].keys()) == {"timestamp", "step"}
     assert SQLiteStorage.get_run_config(legacy_project, "run_1") == {"lr": 0.001}
+    assert SQLiteStorage.get_logs(legacy_fixed_bin_project, run="run_1")[0]["loss"] == 7
+    assert (
+        SQLiteStorage.get_logs(legacy_arrow_json_project, run="run_1")[0]["loss"] == 7
+    )
