@@ -1521,6 +1521,12 @@ class SQLiteStorage:
             cursor.execute(
                 "ALTER TABLE run_revisions ADD COLUMN rev_token TEXT NOT NULL DEFAULT ''"
             )
+            cursor.execute(
+                "UPDATE run_revisions SET rev_token = hex(randomblob(16)) "
+                "WHERE rev_token = ''"
+            )
+            for trigger_name in _RUN_REVISIONS_TRIGGERS:
+                cursor.execute(f"DROP TRIGGER IF EXISTS {trigger_name}")
         except sqlite3.OperationalError:
             pass
         cursor.execute(
