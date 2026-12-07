@@ -1499,6 +1499,18 @@ class SQLiteStorage:
                 yield row_idx, value
 
     @staticmethod
+    def _parquet_file_metadata(parquet_file: Any) -> dict[bytes, bytes]:
+        merged: dict[bytes, bytes] = {}
+        file_meta = getattr(parquet_file, "metadata", None)
+        footer_meta = getattr(file_meta, "metadata", None)
+        if footer_meta:
+            merged.update(footer_meta)
+        schema_meta = parquet_file.schema_arrow.metadata
+        if schema_meta:
+            merged.update(schema_meta)
+        return merged
+
+    @staticmethod
     def _pandas_index_columns(metadata: dict[bytes, bytes] | None) -> set[str]:
         if not metadata:
             return set()
@@ -1645,9 +1657,8 @@ class SQLiteStorage:
                     f"Duplicate column names in parquet file {parquet_path}"
                 )
             schema_indices = {name: idx for idx, name in enumerate(schema_names)}
-            pandas_index_cols = SQLiteStorage._pandas_index_columns(
-                parquet_file.schema_arrow.metadata
-            )
+            file_metadata = SQLiteStorage._parquet_file_metadata(parquet_file)
+            pandas_index_cols = SQLiteStorage._pandas_index_columns(file_metadata)
             is_legacy_json = SQLiteStorage._is_legacy_json_parquet(
                 parquet_file,
                 json_col=json_col,
@@ -1676,16 +1687,46 @@ class SQLiteStorage:
                         for col in structural_cols
                     }
                     if is_legacy_json:
-                        col_values[json_col] = [
-                            SQLiteStorage._normalize_json_column_value(
-                                {k: v for k, v in value.items() if v is not None}
-                                if isinstance(value, dict)
-                                else value
-                            )
-                            for value in batch.column(
-                                schema_indices[json_col]
-                            ).to_pylist()
-                        ]
+                        json_arr = batch.column(schema_indices[json_col])
+                        if pa.types.is_dictionary(json_arr.type):
+                            json_arr = json_arr.dictionary_decode()
+                        if pa.types.is_struct(json_arr.type):
+                            struct_payloads: list[dict[str, object]] = [
+                                {} for _ in range(num_rows)
+                            ]
+                            if json_arr.null_count < num_rows:
+                                valid_struct_rows: set[int] | None = (
+                                    None
+                                    if json_arr.null_count == 0
+                                    else set(
+                                        pc.call_function(
+                                            "indices_nonzero", [json_arr.is_valid()]
+                                        ).to_pylist()
+                                    )
+                                )
+                                for field_idx, field in enumerate(json_arr.type):
+                                    field_name = field.name
+                                    child_arr = json_arr.field(field_idx)
+                                    for (
+                                        row_idx,
+                                        value,
+                                    ) in SQLiteStorage._iter_non_null_column_entries(
+                                        child_arr, pa, pc
+                                    ):
+                                        if (
+                                            valid_struct_rows is None
+                                            or row_idx in valid_struct_rows
+                                        ):
+                                            struct_payloads[row_idx][field_name] = value
+                            col_values[json_col] = [
+                                orjson.dumps(serialize_values(payload))
+                                for payload in struct_payloads
+                            ]
+                        else:
+                            col_values[json_col] = [
+                                SQLiteStorage._normalize_json_column_value(value)
+                                for value in json_arr.to_pylist()
+                            ]
                     else:
                         payloads: list[dict[str, object]] = [
                             {} for _ in range(num_rows)

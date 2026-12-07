@@ -2027,6 +2027,8 @@ def test_import_from_parquet_handles_user_metrics_and_config_column_collisions(
                 "timestamp": pa.array(["2026-01-01T00:00:00+00:00"], type=pa.string()),
                 "run_name": pa.array(["run_1"], type=pa.string()),
                 "step": pa.array([0], type=pa.int64()),
+                "log_id": pa.array([None], type=pa.string()),
+                "space_id": pa.array([None], type=pa.string()),
                 "metrics": pa.array([b'{"loss":7}'], type=pa.binary(10)),
             }
         ),
@@ -2068,41 +2070,37 @@ def test_import_from_parquet_handles_user_metrics_and_config_column_collisions(
     pq.write_table(
         pa.table(
             {
-                "id": pa.array([1, 2], type=pa.int64()),
-                "run_id": pa.array(["rid_1", "rid_2"], type=pa.string()),
+                "id": pa.array([1, 2, 3], type=pa.int64()),
+                "run_id": pa.array(["rid_1", "rid_2", "rid_3"], type=pa.string()),
                 "timestamp": pa.array(
-                    ["2026-01-01T00:00:00+00:00", "2026-01-01T00:00:01+00:00"],
+                    [
+                        "2026-01-01T00:00:00+00:00",
+                        "2026-01-01T00:00:01+00:00",
+                        "2026-01-01T00:00:02+00:00",
+                    ],
                     type=pa.string(),
                 ),
-                "run_name": pa.array(["run_1", "run_2"], type=pa.string()),
-                "step": pa.array([0, 0], type=pa.int64()),
-                "metrics": pa.array(
+                "run_name": pa.array(["run_1", "run_2", "run_3"], type=pa.string()),
+                "step": pa.array([0, 0, 0], type=pa.int64()),
+                "metrics": pa.StructArray.from_arrays(
                     [
-                        {
-                            "loss": 0.5,
-                            "acc": None,
-                            "audio": {"_type": "trackio.audio", "caption": None},
-                        },
-                        {"loss": None, "acc": 0.75, "audio": None},
-                    ],
-                    type=pa.struct(
-                        [
-                            ("loss", pa.float64()),
-                            ("acc", pa.float64()),
-                            (
-                                "audio",
-                                pa.struct(
-                                    [
-                                        ("_type", pa.string()),
-                                        ("caption", pa.string()),
-                                    ]
-                                ),
+                        pa.array([0.5, None, 99.0], type=pa.float64()),
+                        pa.array([None, 0.75, 88.0], type=pa.float64()),
+                        pa.array(
+                            [{"_type": "trackio.audio", "caption": None}, None, None],
+                            type=pa.struct(
+                                [
+                                    ("_type", pa.string()),
+                                    ("caption", pa.string()),
+                                ]
                             ),
-                        ]
-                    ),
+                        ),
+                    ],
+                    names=["loss", "acc", "audio"],
+                    mask=pa.array([False, False, True], type=pa.bool_()),
                 ),
-                "log_id": pa.array([None, None], type=pa.string()),
-                "space_id": pa.array([None, None], type=pa.string()),
+                "log_id": pa.array([None, None, None], type=pa.string()),
+                "space_id": pa.array([None, None, None], type=pa.string()),
             }
         ),
         Path(temp_dir) / f"{legacy_struct_project}.parquet",
@@ -2162,6 +2160,10 @@ def test_import_from_parquet_handles_user_metrics_and_config_column_collisions(
     assert SQLiteStorage.get_logs(legacy_struct_project, run="run_2")[0] == {
         "acc": 0.75,
         "timestamp": "2026-01-01T00:00:01+00:00",
+        "step": 0,
+    }
+    assert SQLiteStorage.get_logs(legacy_struct_project, run="run_3")[0] == {
+        "timestamp": "2026-01-01T00:00:02+00:00",
         "step": 0,
     }
     assert SQLiteStorage.get_run_config(legacy_struct_project, "run_1") == {"lr": 0.01}
@@ -2330,6 +2332,45 @@ def test_import_from_parquet_handles_user_metrics_and_config_column_collisions(
         Path(temp_dir) / f"{pandas_metrics_idx_project}_configs.parquet",
     )
 
+    # A pandas index declared in Parquet footer key-value metadata (not schema
+    # metadata) must also be recognized so legacy string/binary payloads import cleanly.
+    footer_pandas_meta = {b"pandas": orjson.dumps({"index_columns": ["sample_idx"]})}
+    footer_str_project = "proj_legacy_footer_pandas_str"
+    footer_str_table = pa.table(
+        {
+            "id": pa.array([1], type=pa.int64()),
+            "run_id": pa.array(["rid_1"], type=pa.string()),
+            "timestamp": pa.array(["2026-01-01T00:00:00+00:00"], type=pa.string()),
+            "run_name": pa.array(["run_1"], type=pa.string()),
+            "step": pa.array([0], type=pa.int64()),
+            "metrics": pa.array(['{"loss":7}'], type=pa.string()),
+            "sample_idx": pa.array([42], type=pa.int64()),
+        }
+    )
+    footer_str_path = Path(temp_dir) / f"{footer_str_project}.parquet"
+    with pq.ParquetWriter(footer_str_path, footer_str_table.schema) as writer:
+        writer.write_table(footer_str_table)
+        writer.add_key_value_metadata(footer_pandas_meta)
+    assert pq.ParquetFile(footer_str_path).schema_arrow.metadata is None
+
+    footer_bin_project = "proj_legacy_footer_pandas_bin"
+    footer_bin_table = pa.table(
+        {
+            "id": pa.array([1], type=pa.int64()),
+            "run_id": pa.array(["rid_1"], type=pa.string()),
+            "timestamp": pa.array(["2026-01-01T00:00:00+00:00"], type=pa.string()),
+            "run_name": pa.array(["run_1"], type=pa.string()),
+            "step": pa.array([0], type=pa.int64()),
+            "metrics": pa.array([b'{"loss":7}'], type=pa.binary()),
+            "sample_idx": pa.array([42], type=pa.int64()),
+        }
+    )
+    footer_bin_path = Path(temp_dir) / f"{footer_bin_project}.parquet"
+    with pq.ParquetWriter(footer_bin_path, footer_bin_table.schema) as writer:
+        writer.write_table(footer_bin_table)
+        writer.add_key_value_metadata(footer_pandas_meta)
+    assert pq.ParquetFile(footer_bin_path).schema_arrow.metadata is None
+
     SQLiteStorage.import_from_parquet()
 
     assert SQLiteStorage.get_logs(interleaved_str_project, run="run_1")[0]["loss"] == 7
@@ -2338,6 +2379,16 @@ def test_import_from_parquet_handles_user_metrics_and_config_column_collisions(
     )
     assert SQLiteStorage.get_logs(pandas_bin_project, run="run_1")[0]["loss"] == 7
     assert SQLiteStorage.get_logs(pandas_json_project, run="run_1")[0]["loss"] == 7
+    assert SQLiteStorage.get_logs(footer_str_project, run="run_1")[0] == {
+        "loss": 7,
+        "timestamp": "2026-01-01T00:00:00+00:00",
+        "step": 0,
+    }
+    assert SQLiteStorage.get_logs(footer_bin_project, run="run_1")[0] == {
+        "loss": 7,
+        "timestamp": "2026-01-01T00:00:00+00:00",
+        "step": 0,
+    }
     control_log = SQLiteStorage.get_logs(pandas_sibling_control_project, run="run_1")[0]
     assert control_log == {
         "metrics": '{"loss":7}',
