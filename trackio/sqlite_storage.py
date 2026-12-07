@@ -1529,7 +1529,7 @@ class SQLiteStorage:
     ) -> bool:
         schema = parquet_file.schema_arrow
         schema_names = schema.names
-        if json_col not in schema_names:
+        if json_col not in schema_names or json_col in pandas_index_cols:
             return False
         # Legacy unflattened Parquet files were exported directly from SQLite tables,
         # so they contain only structural columns (plus any pandas-serialized index
@@ -1677,7 +1677,11 @@ class SQLiteStorage:
                     }
                     if is_legacy_json:
                         col_values[json_col] = [
-                            SQLiteStorage._normalize_json_column_value(value)
+                            SQLiteStorage._normalize_json_column_value(
+                                {k: v for k, v in value.items() if v is not None}
+                                if isinstance(value, dict)
+                                else value
+                            )
                             for value in batch.column(
                                 schema_indices[json_col]
                             ).to_pylist()
