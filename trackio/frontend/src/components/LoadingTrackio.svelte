@@ -19,14 +19,16 @@
     </div>
   </div>
   <div class="loading-spinner" aria-hidden="true"></div>
-  <span class="sr-only">Loading</span>
+  <span class="sr-only loading-label">Loading</span>
 </div>
 
 <style>
   .trackio-loading {
     display: flex;
+    flex-direction: column;
     align-items: center;
     justify-content: center;
+    gap: 12px;
     width: 100%;
     min-height: min(70vh, 640px);
     padding: 32px 24px;
@@ -112,6 +114,13 @@
       animation: none;
       border-style: dashed;
     }
+  }
+
+  .loading-label {
+    font-size: var(--text-xs, 12px);
+    font-weight: 500;
+    letter-spacing: 0.02em;
+    color: var(--body-text-color-subdued, #6b7280);
   }
 
   .sr-only {

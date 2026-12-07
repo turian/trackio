@@ -100,13 +100,24 @@ html[data-display-neutral-palette="true"] .app-header img {
 html[data-display-monotone-loading="true"] .trackio-loading .logo-base .logo-img,
 html[data-display-neutral-palette="true"] .trackio-loading .logo-base .logo-img {
   filter: grayscale(1);
-  opacity: 0.25;
+  opacity: 0.45;
 }
 
 html[data-display-monotone-loading="true"] .trackio-loading .logo-overlay .logo-img,
 html[data-display-neutral-palette="true"] .trackio-loading .logo-overlay .logo-img {
   filter: grayscale(1);
-  opacity: 0.85;
+  opacity: 1;
+}
+
+html[data-display-monotone-loading="true"] .trackio-loading .loading-label,
+html[data-display-neutral-palette="true"] .trackio-loading .loading-label {
+  position: static;
+  width: auto;
+  height: auto;
+  margin: 0;
+  overflow: visible;
+  clip: auto;
+  white-space: normal;
 }
 
 @media (prefers-reduced-motion: reduce) {
