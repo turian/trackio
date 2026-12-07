@@ -83,6 +83,10 @@ _READ_ONLY_PRAGMAS = frozenset(
 _READ_ONLY_VALUE_PRAGMAS = frozenset({"user_version"})
 SEARCHABLE_SPAN_FIELDS = ("id", "name", "kind", "model", "status", "error", "metadata")
 TRACE_PAYLOAD_TYPE = "trackio.trace"
+_PARQUET_FORMAT_META_KEY = b"trackio.parquet_format"
+_PARQUET_FORMAT_FLATTENED = b"flattened"
+_PARQUET_NULL_KEYS_META_KEY = b"trackio.null_keys_column"
+_PARQUET_NULL_KEYS_COL_PREFIX = "__trackio_null_keys__"
 
 
 def _at_time_window_params(at_time: str, window: int | float) -> list[str]:
@@ -1420,20 +1424,46 @@ class SQLiteStorage:
     def _flatten_json_rows(
         rows: list[dict[str, object]], json_col: str
     ) -> list[dict[str, object]]:
-        flattened_rows = []
+        flat_rows, _ = SQLiteStorage._flatten_json_rows_with_null_keys(rows, json_col)
+        return flat_rows
+
+    @staticmethod
+    def _flatten_json_rows_with_null_keys(
+        rows: list[dict[str, object]], json_col: str
+    ) -> tuple[list[dict[str, object]], list[list[str] | None]]:
+        flattened_rows: list[dict[str, object]] = []
+        row_null_keys: list[list[str] | None] = []
         for row in rows:
             flat_row = {key: value for key, value in row.items() if key != json_col}
             expanded = SQLiteStorage._decode_json_blob(
                 cast("str | bytes | None", row.get(json_col))
             )
+            null_keys: list[str] = []
             for key, value in expanded.items():
                 if key not in flat_row:
                     flat_row[key] = value
+                    if value is None:
+                        null_keys.append(key)
             flattened_rows.append(flat_row)
-        return flattened_rows
+            row_null_keys.append(null_keys or None)
+        return flattened_rows, row_null_keys
 
     @staticmethod
-    def _write_parquet_rows(parquet_path: Path, rows: list[dict[str, object]]) -> None:
+    def _choose_null_keys_column(existing_columns: set[str]) -> str:
+        if _PARQUET_NULL_KEYS_COL_PREFIX not in existing_columns:
+            return _PARQUET_NULL_KEYS_COL_PREFIX
+        suffix = 1
+        while f"{_PARQUET_NULL_KEYS_COL_PREFIX}{suffix}" in existing_columns:
+            suffix += 1
+        return f"{_PARQUET_NULL_KEYS_COL_PREFIX}{suffix}"
+
+    @staticmethod
+    def _write_parquet_rows(
+        parquet_path: Path,
+        rows: list[dict[str, object]],
+        *,
+        schema_metadata: dict[bytes, bytes] | None = None,
+    ) -> None:
         if not rows:
             return
         pa, pq = SQLiteStorage._require_pyarrow()
@@ -1446,6 +1476,10 @@ class SQLiteStorage:
                     seen_columns.add(key)
         normalized_rows = [{key: row.get(key) for key in column_names} for row in rows]
         table = pa.Table.from_pylist(normalized_rows)
+        if schema_metadata:
+            merged_metadata = dict(table.schema.metadata or {})
+            merged_metadata.update(schema_metadata)
+            table = table.replace_schema_metadata(merged_metadata)
         write_kwargs = {
             "write_page_index": True,
             "use_content_defined_chunking": True,
@@ -1471,28 +1505,150 @@ class SQLiteStorage:
         return orjson.dumps(serialize_values(value))
 
     @staticmethod
-    def _rows_to_sql_table_rows(
-        rows: list[dict[str, object]],
+    def _iter_non_null_column_entries(
+        arr: Any, pa: Any, pc: Any
+    ) -> Generator[tuple[int, object], None, None]:
+        num_rows = len(arr)
+        if arr.null_count == num_rows:
+            return
+        if arr.null_count == 0:
+            for row_idx, value in enumerate(arr.to_pylist()):
+                if value is not None:
+                    yield row_idx, value
+            return
+        valid_indices = pc.call_function("indices_nonzero", [arr.is_valid()])
+        index_list = valid_indices.to_pylist()
+        try:
+            valid_values = arr.take(valid_indices).to_pylist()
+        except pa.ArrowNotImplementedError:
+            for row_idx in index_list:
+                value = arr[row_idx].as_py()
+                if value is not None:
+                    yield row_idx, value
+            return
+        for row_idx, value in zip(index_list, valid_values, strict=True):
+            if value is not None:
+                yield row_idx, value
+
+    @staticmethod
+    def _import_parquet_json_table(
+        parquet_path: Path,
+        db_path: Path,
+        project: str,
+        table: str,
         *,
         json_col: str,
         structural_cols: list[str],
-    ) -> list[dict[str, object]]:
-        sql_rows = []
-        for row in rows:
-            sql_row = {col: row.get(col) for col in structural_cols}
-            if json_col in row:
-                sql_row[json_col] = SQLiteStorage._normalize_json_column_value(
-                    row.get(json_col)
+        columns: list[str],
+        batch_size: int = 16384,
+    ) -> None:
+        pa, pq = SQLiteStorage._require_pyarrow()
+        import pyarrow.compute as pc
+
+        structural_set = set(structural_cols)
+        placeholders = ", ".join(["?"] * len(columns))
+        insert_sql = (
+            f"INSERT INTO {table} ({', '.join(columns)}) VALUES ({placeholders})"
+        )
+
+        with pq.ParquetFile(parquet_path) as parquet_file:
+            schema_names = parquet_file.schema_arrow.names
+            if len(schema_names) != len(set(schema_names)):
+                raise ValueError(
+                    f"Duplicate column names in parquet file {parquet_path}"
                 )
-            else:
-                payload = {
-                    key: value
-                    for key, value in row.items()
-                    if key not in structural_cols and key != json_col
-                }
-                sql_row[json_col] = orjson.dumps(serialize_values(payload))
-            sql_rows.append(sql_row)
-        return sql_rows
+            schema_indices = {name: idx for idx, name in enumerate(schema_names)}
+            metadata = parquet_file.schema_arrow.metadata or {}
+            is_flattened = (
+                metadata.get(_PARQUET_FORMAT_META_KEY) == _PARQUET_FORMAT_FLATTENED
+            )
+            raw_null_keys_col = metadata.get(_PARQUET_NULL_KEYS_META_KEY)
+            null_keys_col: str | None = None
+            if raw_null_keys_col is not None:
+                decoded = raw_null_keys_col.decode("utf-8")
+                if decoded in schema_indices and decoded not in structural_set:
+                    null_keys_col = decoded
+            SQLiteStorage.init_db(project)
+            with SQLiteStorage._get_connection(
+                db_path, configure_pragmas=False, row_factory=None
+            ) as conn:
+                cursor = conn.cursor()
+                cursor.execute(f"DELETE FROM {table}")
+                for batch in parquet_file.iter_batches(batch_size=batch_size):
+                    num_rows = batch.num_rows
+                    if num_rows == 0:
+                        continue
+                    col_values: dict[str, list[object]] = {
+                        col: (
+                            batch.column(schema_indices[col]).to_pylist()
+                            if col in schema_indices
+                            else [None] * num_rows
+                        )
+                        for col in structural_cols
+                    }
+                    if not is_flattened and json_col in schema_indices:
+                        col_values[json_col] = [
+                            SQLiteStorage._normalize_json_column_value(value)
+                            for value in batch.column(
+                                schema_indices[json_col]
+                            ).to_pylist()
+                        ]
+                    else:
+                        payloads: list[dict[str, object]] = [
+                            {} for _ in range(num_rows)
+                        ]
+                        explicit_null_rows_by_col: dict[str, list[int]] = {}
+                        if null_keys_col is not None:
+                            null_keys_arr = batch.column(schema_indices[null_keys_col])
+                            for (
+                                row_idx,
+                                null_keys,
+                            ) in SQLiteStorage._iter_non_null_column_entries(
+                                null_keys_arr, pa, pc
+                            ):
+                                if not isinstance(null_keys, (list, tuple)):
+                                    continue
+                                for key in null_keys:
+                                    if (
+                                        isinstance(key, str)
+                                        and key not in structural_set
+                                        and key != null_keys_col
+                                        and (is_flattened or key != json_col)
+                                    ):
+                                        explicit_null_rows_by_col.setdefault(
+                                            key, []
+                                        ).append(row_idx)
+                        for col_idx, col_name in enumerate(schema_names):
+                            if col_name in structural_set or col_name == null_keys_col:
+                                continue
+                            for (
+                                row_idx,
+                                value,
+                            ) in SQLiteStorage._iter_non_null_column_entries(
+                                batch.column(col_idx), pa, pc
+                            ):
+                                payloads[row_idx][col_name] = value
+                            null_row_indices = explicit_null_rows_by_col.pop(
+                                col_name, None
+                            )
+                            if null_row_indices:
+                                for row_idx in null_row_indices:
+                                    if col_name not in payloads[row_idx]:
+                                        payloads[row_idx][col_name] = None
+                        for (
+                            col_name,
+                            null_row_indices,
+                        ) in explicit_null_rows_by_col.items():
+                            for row_idx in null_row_indices:
+                                if col_name not in payloads[row_idx]:
+                                    payloads[row_idx][col_name] = None
+                        col_values[json_col] = [
+                            orjson.dumps(serialize_values(payload))
+                            for payload in payloads
+                        ]
+                    ordered_cols = [col_values[column] for column in columns]
+                    cursor.executemany(insert_sql, zip(*ordered_cols, strict=True))
+                conn.commit()
 
     @staticmethod
     def _replace_table_rows(
@@ -1528,8 +1684,22 @@ class SQLiteStorage:
         rows = SQLiteStorage._read_table_rows(db_path, table)
         if not rows:
             return
-        flat_rows = SQLiteStorage._flatten_json_rows(rows, json_col)
-        SQLiteStorage._write_parquet_rows(parquet_path, flat_rows)
+        flat_rows, row_null_keys = SQLiteStorage._flatten_json_rows_with_null_keys(
+            rows, json_col
+        )
+        schema_metadata: dict[bytes, bytes] = {
+            _PARQUET_FORMAT_META_KEY: _PARQUET_FORMAT_FLATTENED
+        }
+        if any(row_null_keys):
+            existing_columns = {key for flat_row in flat_rows for key in flat_row}
+            null_keys_col = SQLiteStorage._choose_null_keys_column(existing_columns)
+            for flat_row, null_keys in zip(flat_rows, row_null_keys, strict=True):
+                if null_keys is not None:
+                    flat_row[null_keys_col] = null_keys
+            schema_metadata[_PARQUET_NULL_KEYS_META_KEY] = null_keys_col.encode("utf-8")
+        SQLiteStorage._write_parquet_rows(
+            parquet_path, flat_rows, schema_metadata=schema_metadata
+        )
 
     @staticmethod
     def export_to_parquet():
@@ -1792,11 +1962,12 @@ class SQLiteStorage:
 
             SQLiteStorage._cleanup_wal_sidecars(db_path)
 
-            rows = SQLiteStorage._read_parquet_rows(parquet_path)
             project = db_path.stem
-            SQLiteStorage.init_db(project)
-            metrics_rows = SQLiteStorage._rows_to_sql_table_rows(
-                rows,
+            SQLiteStorage._import_parquet_json_table(
+                parquet_path,
+                db_path,
+                project,
+                "metrics",
                 json_col="metrics",
                 structural_cols=[
                     "id",
@@ -1807,12 +1978,7 @@ class SQLiteStorage:
                     "log_id",
                     "space_id",
                 ],
-            )
-            SQLiteStorage._replace_table_rows(
-                db_path,
-                "metrics",
-                metrics_rows,
-                [
+                columns=[
                     "id",
                     "run_id",
                     "timestamp",
@@ -1833,10 +1999,11 @@ class SQLiteStorage:
             if project_name not in imported_projects and not db_path.exists():
                 continue
 
-            rows = SQLiteStorage._read_parquet_rows(parquet_path)
-            SQLiteStorage.init_db(project_name)
-            system_rows = SQLiteStorage._rows_to_sql_table_rows(
-                rows,
+            SQLiteStorage._import_parquet_json_table(
+                parquet_path,
+                db_path,
+                project_name,
+                "system_metrics",
                 json_col="metrics",
                 structural_cols=[
                     "id",
@@ -1846,12 +2013,7 @@ class SQLiteStorage:
                     "log_id",
                     "space_id",
                 ],
-            )
-            SQLiteStorage._replace_table_rows(
-                db_path,
-                "system_metrics",
-                system_rows,
-                [
+                columns=[
                     "id",
                     "run_id",
                     "timestamp",
@@ -1871,18 +2033,14 @@ class SQLiteStorage:
             if project_name not in imported_projects and not db_path.exists():
                 continue
 
-            rows = SQLiteStorage._read_parquet_rows(parquet_path)
-            SQLiteStorage.init_db(project_name)
-            config_rows = SQLiteStorage._rows_to_sql_table_rows(
-                rows,
+            SQLiteStorage._import_parquet_json_table(
+                parquet_path,
+                db_path,
+                project_name,
+                "configs",
                 json_col="config",
                 structural_cols=["id", "run_id", "run_name", "created_at"],
-            )
-            SQLiteStorage._replace_table_rows(
-                db_path,
-                "configs",
-                config_rows,
-                ["id", "run_id", "run_name", "config", "created_at"],
+                columns=["id", "run_id", "run_name", "config", "created_at"],
             )
 
         traces_parquet_names = [f for f in all_paths if f.endswith("_traces.parquet")]
