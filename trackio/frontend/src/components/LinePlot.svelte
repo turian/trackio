@@ -8,7 +8,7 @@
     createVegaViewManager,
     observeNearViewport,
   } from "../lib/chartLifecycle.js";
-  import { escapeVegaField } from "../lib/vega.js";
+  import { buildHoverSeriesConfig, escapeVegaField } from "../lib/vega.js";
 
   let {
     data = [],
@@ -41,6 +41,7 @@
 
   let lastStructuralKey = null;
   let lastHasSmoothed = false;
+  let lastNeedsRowClone = false;
   let resolvedColorLabel = $derived(colorLabel || colorField);
   let resolvedDashLabel = $derived(dashLabel || dashField);
   let resolvedYLabel = $derived(yLabel || (y.includes("/") ? y.split("/").pop() : y));
@@ -225,13 +226,58 @@
       { field: yVegaField, type: "quantitative", title: yTitle },
     );
 
-    const hoverParams = [{
-      name: "hover",
-      select: { type: "point", on: "pointerover", nearest: true, clear: "pointerout" },
-    }];
+    const hoverSeries = buildHoverSeriesConfig({
+      colorField: hasColor ? colorField : "",
+      dashField: hasDash ? dashField : "",
+    });
+    const hasHoverSeries = hoverSeries.fields.length > 0;
+    const needsRowClone = hoverSeries.transforms.length > 0;
+    lastNeedsRowClone = needsRowClone;
+    const toVegaRows = (rows) =>
+      needsRowClone ? rows.map((row) => ({ ...row })) : rows;
+
+    const hoverParams = [
+      {
+        name: "hover",
+        select: {
+          type: "point",
+          on: "pointerover",
+          nearest: true,
+          clear: "pointerout",
+          toggle: false,
+        },
+      },
+      ...(hasHoverSeries
+        ? [
+            {
+              name: "hover_series",
+              select: {
+                type: "point",
+                fields: hoverSeries.fields,
+                on: "pointerover",
+                nearest: true,
+                clear: "pointerout",
+                toggle: false,
+              },
+            },
+          ]
+        : []),
+    ];
+
+    const hoverLineLayer = (dataSpec) => ({
+      ...dataSpec,
+      transform: [
+        ...hoverSeries.transforms,
+        { filter: { param: "hover_series", empty: false } },
+      ],
+      mark: lineMark({ tooltip: null }),
+      encoding: { x: xEnc, y: yEnc, ...colorEnc, ...dashEnc },
+      name: "hover_line",
+    });
 
     const hoverPointLayer = (dataSpec, layerName) => ({
       ...dataSpec,
+      ...(hoverSeries.transforms.length > 0 ? { transform: hoverSeries.transforms } : {}),
       mark: { type: "circle", clip: true, size: 60, opacity: 0 },
       encoding: {
         x: xEnc,
@@ -248,6 +294,9 @@
     });
 
     if (hasSmoothed) {
+      const smoothedDataSpec = {
+        data: { name: "data_smoothed", values: toVegaRows(smoothedData) },
+      };
       layers.push({
         data: { name: "data_original", values: originalData },
         mark: lineMark({ strokeWidth: 1, opacity: 0.3 }),
@@ -255,24 +304,29 @@
         name: "original",
       });
       layers.push({
-        data: { name: "data_smoothed", values: smoothedData },
+        ...smoothedDataSpec,
         mark: lineMark(),
         encoding: { x: xEnc, y: yEnc, ...colorEnc, ...dashEnc },
         name: "plot",
       });
-      layers.push(
-        hoverPointLayer({ data: { name: "data_smoothed", values: smoothedData } }, "hover_points"),
-      );
+      if (hasHoverSeries) {
+        layers.push(hoverLineLayer(smoothedDataSpec));
+      }
+      layers.push(hoverPointLayer(smoothedDataSpec, "hover_points"));
     } else {
+      const plotDataSpec = {
+        data: { name: "data_plot", values: toVegaRows(data) },
+      };
       layers.push({
-        data: { name: "data_plot", values: data },
+        ...plotDataSpec,
         mark: lineMark(),
         encoding: { x: xEnc, y: yEnc, ...colorEnc, ...dashEnc },
         name: "plot",
       });
-      layers.push(
-        hoverPointLayer({ data: { name: "data_plot", values: data } }, "hover_points"),
-      );
+      if (hasHoverSeries) {
+        layers.push(hoverLineLayer(plotDataSpec));
+      }
+      layers.push(hoverPointLayer(plotDataSpec, "hover_points"));
     }
 
     return {
@@ -338,11 +392,13 @@
     if (hasSmoothed !== lastHasSmoothed) return false;
 
     try {
+      const toVegaRows = (rows) =>
+        lastNeedsRowClone ? rows.map((row) => ({ ...row })) : rows;
       if (hasSmoothed) {
         replaceDataset(view, "data_original", originalData);
-        replaceDataset(view, "data_smoothed", smoothedData);
+        replaceDataset(view, "data_smoothed", toVegaRows(smoothedData));
       } else {
-        replaceDataset(view, "data_plot", data);
+        replaceDataset(view, "data_plot", toVegaRows(data));
       }
 
       view.run();
