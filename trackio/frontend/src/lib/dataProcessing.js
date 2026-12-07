@@ -247,6 +247,105 @@ function collectFiniteValues(rows, yField) {
   return { values, yMin, yMax };
 }
 
+function interpolateSegmentY(left, right, x, xColumn, yField) {
+  const y0 = left[yField];
+  const y1 = right[yField];
+  if (y0 === y1) return y0;
+  const x0 = left[xColumn];
+  const x1 = right[xColumn];
+  let t;
+  const dx = x1 - x0;
+  if (Number.isFinite(dx)) {
+    if (dx === 0) return y0;
+    t = (x - x0) / dx;
+  } else {
+    const scale = Math.max(Math.abs(x0), Math.abs(x1));
+    const sdx = x1 / scale - x0 / scale;
+    if (sdx === 0) return y0;
+    t = (x / scale - x0 / scale) / sdx;
+  }
+  return y0 * (1 - t) + y1 * t;
+}
+
+function collectSeriesWindowValues(rows, xColumn, yField, lo, hi) {
+  const valid = [];
+  for (const r of rows) {
+    const x = r[xColumn];
+    const y = r[yField];
+    if (
+      typeof x === "number" &&
+      Number.isFinite(x) &&
+      typeof y === "number" &&
+      Number.isFinite(y)
+    ) {
+      valid.push(r);
+    }
+  }
+  if (valid.length === 0) return [];
+
+  valid.sort((a, b) => a[xColumn] - b[xColumn]);
+
+  const inWindow = [];
+  let leftNeighbor = null;
+  let rightNeighbor = null;
+  for (const r of valid) {
+    const x = r[xColumn];
+    if (x < lo) {
+      leftNeighbor = r;
+    } else if (x > hi) {
+      if (rightNeighbor === null) rightNeighbor = r;
+    } else {
+      inWindow.push(r);
+    }
+  }
+
+  if (inWindow.length === 0) {
+    if (leftNeighbor !== null && rightNeighbor !== null) {
+      return [
+        interpolateSegmentY(leftNeighbor, rightNeighbor, lo, xColumn, yField),
+        interpolateSegmentY(leftNeighbor, rightNeighbor, hi, xColumn, yField),
+      ];
+    }
+    return [];
+  }
+
+  const windowStats = collectFiniteValues(inWindow, yField);
+  const firstIn = inWindow[0];
+  const lastIn = inWindow[inWindow.length - 1];
+
+  if (inWindow.length === 1) {
+    const values = [...windowStats.values];
+    if (leftNeighbor !== null && firstIn[xColumn] > lo) {
+      values.push(leftNeighbor[yField]);
+    }
+    if (rightNeighbor !== null && lastIn[xColumn] < hi) {
+      values.push(rightNeighbor[yField]);
+    }
+    return values;
+  }
+
+  if (windowStats.yMin === windowStats.yMax) {
+    const values = [...windowStats.values];
+    if (
+      leftNeighbor !== null &&
+      firstIn[xColumn] > lo &&
+      leftNeighbor[yField] !== firstIn[yField]
+    ) {
+      values.push(interpolateSegmentY(leftNeighbor, firstIn, lo, xColumn, yField));
+    }
+    if (
+      rightNeighbor !== null &&
+      lastIn[xColumn] < hi &&
+      rightNeighbor[yField] !== lastIn[yField]
+    ) {
+      values.push(interpolateSegmentY(lastIn, rightNeighbor, hi, xColumn, yField));
+    }
+    return values;
+  }
+
+  return windowStats.values;
+}
+
 export function computeVisibleYExtent(
   originals,
   xColumn,
@@ -264,36 +363,53 @@ export function computeVisibleYExtent(
     return values.length > 0 ? [yMin, yMax] : undefined;
   }
 
-  // Only rows with a finite X coordinate are plotted by Vega-Lite.
   const plotted = originals.filter(
     (r) => typeof r[xColumn] === "number" && Number.isFinite(r[xColumn]),
   );
   const baseRows = plotted.length > 0 ? plotted : originals;
 
-  let stats = collectFiniteValues(baseRows, yField);
-  if (xLim) {
-    const lo = Math.min(xLim[0], xLim[1]);
-    const hi = Math.max(xLim[0], xLim[1]);
-    const inWindow = baseRows.filter(
-      (r) => r[xColumn] >= lo && r[xColumn] <= hi,
-    );
-    const windowStats = collectFiniteValues(inWindow, yField);
-    // Keep a nonzero Y spread when zooming tightly around a single sample so
-    // sloped segments to retained neighboring points are not flattened; when
-    // multiple samples are visible inside xLim, use the zoomed window directly
-    // so off-screen spikes do not leak into flat zoomed regions.
-    if (
-      windowStats.values.length > 1 ||
-      (windowStats.values.length === 1 && stats.yMin === stats.yMax)
-    ) {
-      stats = windowStats;
+  const seriesGroups = new Map();
+  for (const r of baseRows) {
+    const key = r.series_key ?? r.run ?? "";
+    let list = seriesGroups.get(key);
+    if (!list) {
+      list = [];
+      seriesGroups.set(key, list);
     }
+    list.push(r);
   }
 
-  if (stats.values.length === 0) return undefined;
+  const lo = xLim ? Math.min(xLim[0], xLim[1]) : null;
+  const hi = xLim ? Math.max(xLim[0], xLim[1]) : null;
 
-  const clipped = computeOutlierYExtent(stats.values, s, { logScale });
-  return clipped ?? [stats.yMin, stats.yMax];
+  let unionMin = Infinity;
+  let unionMax = -Infinity;
+  for (const groupRows of seriesGroups.values()) {
+    const values =
+      xLim && plotted.length > 0
+        ? collectSeriesWindowValues(groupRows, xColumn, yField, lo, hi)
+        : collectFiniteValues(groupRows, yField).values;
+    if (values.length === 0) continue;
+    const extent = computeOutlierYExtent(values, s, { logScale });
+    if (!extent) continue;
+    if (extent[0] < unionMin) unionMin = extent[0];
+    if (extent[1] > unionMax) unionMax = extent[1];
+  }
+
+  if (
+    unionMin <= unionMax &&
+    Number.isFinite(unionMin) &&
+    Number.isFinite(unionMax)
+  ) {
+    return [unionMin, unionMax];
+  }
+
+  const fallback = collectFiniteValues(baseRows, yField);
+  if (fallback.values.length === 0) return undefined;
+  return computeOutlierYExtent(fallback.values, s, { logScale }) ?? [
+    fallback.yMin,
+    fallback.yMax,
+  ];
 }
 
 export function computeMetricPlotData(

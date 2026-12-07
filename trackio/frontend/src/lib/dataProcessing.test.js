@@ -354,4 +354,50 @@ describe("computeMetricPlotData outlier removal", () => {
     expect(clippedSigned[0] / 1.6e308).toBeCloseTo(-0.4, 6);
     expect(clippedSigned[1]).toBe(1.6e308);
   });
+
+  test("keeps sparse bridging runs visible when zooming multi-run charts", () => {
+    const denseLogs = Array.from({ length: 101 }, (_, step) => ({
+      step,
+      loss: 1 + ((step % 3) - 1) * 0.1,
+    }));
+    const sparseLogs = [
+      { step: 0, loss: 3 },
+      { step: 50, loss: 3 },
+      { step: 100, loss: 3 },
+    ];
+    const denseRows = processRunData(denseLogs, "run-a", 0, "step", false, false).rows;
+    const sparseRows = processRunData(sparseLogs, "run-b", 0, "step", false, false).rows;
+    const combined = [...denseRows, ...sparseRows];
+
+    const unclipped = computeMetricPlotData(combined, "step", "loss", [10, 40], {
+      removeOutliers: false,
+      outlierSigma: 2,
+    });
+    expect(unclipped.yExtent[0]).toBeCloseTo(0.9, 6);
+    expect(unclipped.yExtent[1]).toBe(3);
+
+    const clipped = computeMetricPlotData(combined, "step", "loss", [10, 40], {
+      removeOutliers: true,
+      outlierSigma: 2,
+    });
+    expect(clipped.yExtent[0]).toBeCloseTo(0.9, 6);
+    expect(clipped.yExtent[1]).toBe(3);
+  });
+
+  test("preserves nonzero yExtent when a sloped segment crosses inside a flat zoom window", () => {
+    const logs = [
+      { step: 0, loss: 10000 },
+      ...Array.from({ length: 10 }, (_, i) => ({ step: i + 1, loss: 1 })),
+    ];
+    const { rows } = processRunData(logs, "run-1", 0, "step", false, false);
+
+    // Zooming to [0.5, 10] includes part of the slope from (0, 10000) to (1, 1)
+    const partialSlope = computeMetricPlotData(rows, "step", "loss", [0.5, 10], {
+      removeOutliers: true,
+      outlierSigma: 2,
+    });
+    expect(partialSlope.yExtent[0]).toBe(1);
+    expect(partialSlope.yExtent[1]).toBeGreaterThan(1);
+    expect(partialSlope.yExtent[1]).toBeLessThan(10000);
+  });
 });
