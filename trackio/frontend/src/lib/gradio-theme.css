@@ -122,3 +122,25 @@
 	--container-radius: var(--radius-lg);
 	--layer-top: 9999;
 }
+
+#vg-tooltip-element .run-name-with-dot {
+	display: inline-flex;
+	align-items: center;
+	gap: 5px;
+	max-width: 100%;
+	vertical-align: middle;
+}
+
+#vg-tooltip-element .run-dot {
+	width: 8px;
+	height: 8px;
+	border-radius: 50%;
+	flex-shrink: 0;
+}
+
+#vg-tooltip-element .tooltip-run-name {
+	min-width: 0;
+	overflow: hidden;
+	text-overflow: ellipsis;
+	white-space: nowrap;
+}

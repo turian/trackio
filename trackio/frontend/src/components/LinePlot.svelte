@@ -9,6 +9,7 @@
     observeNearViewport,
   } from "../lib/chartLifecycle.js";
   import { escapeVegaField } from "../lib/vega.js";
+  import { createRunColorTooltip } from "../lib/tooltip.js";
 
   let {
     data = [],
@@ -372,6 +373,14 @@
     const target = container;
     const spec = buildSpec();
     const structuralKey = getStructuralKey();
+    const tooltip = createRunColorTooltip({
+      getRunLabel: () =>
+        colorField && data.length > 0 && Object.hasOwn(data[0], colorField)
+          ? resolvedColorLabel
+          : "",
+      getColorField: () => colorField,
+      getColorMap: () => colorMap,
+    });
 
     try {
       const result = await viewManager.replace(
@@ -379,6 +388,7 @@
           embed(target, spec, {
             actions: false,
             renderer: "canvas",
+            tooltip: tooltip.options,
           }),
         target,
       );
@@ -386,6 +396,7 @@
         if (result) viewManager.clear();
         return;
       }
+      tooltip.attach(result.view);
       lastStructuralKey = structuralKey;
       requestAnimationFrame(() => {
         if (viewManager.current === result.view) syncViewSize();
