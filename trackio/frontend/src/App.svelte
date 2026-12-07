@@ -787,8 +787,16 @@
   }
 
   :global(body) {
-    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto,
-      "Helvetica Neue", Arial, sans-serif;
+    font-family: var(
+      --font,
+      -apple-system,
+      BlinkMacSystemFont,
+      "Segoe UI",
+      Roboto,
+      "Helvetica Neue",
+      Arial,
+      sans-serif
+    );
     background: var(--background-fill-primary, #fff);
     color: var(--body-text-color, #1f2937);
     font-size: var(--text-md, 14px);

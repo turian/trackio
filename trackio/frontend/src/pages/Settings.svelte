@@ -1,8 +1,13 @@
 <script>
   import { copyTextToClipboard } from "../lib/clipboard.js";
   import {
+    DEFAULT_DISPLAY_SETTINGS,
+    DISPLAY_SETTING_OPTIONS,
+    getDisplaySettings,
     getThemePreference,
+    setDisplaySettings,
     setThemePreference,
+    updateDisplaySetting,
   } from "../lib/theme.js";
   import { getSavedWriteToken, saveWriteToken } from "../lib/urlTokens.js";
 
@@ -15,6 +20,10 @@
   } = $props();
 
   let themeChoice = $state(getThemePreference());
+  let displaySettings = $state(getDisplaySettings());
+  let hasCustomDisplaySettings = $derived(
+    Object.values(displaySettings).some(Boolean),
+  );
   let writeToken = $state(getSavedWriteToken());
   let savedWriteToken = $state(getSavedWriteToken());
   let checkingWriteToken = $state(false);
@@ -66,6 +75,14 @@
   function switchTheme(value) {
     themeChoice = value;
     setThemePreference(value);
+  }
+
+  function toggleDisplaySetting(key, enabled) {
+    displaySettings = updateDisplaySetting(key, enabled);
+  }
+
+  function resetDisplaySettings() {
+    displaySettings = setDisplaySettings(DEFAULT_DISPLAY_SETTINGS);
   }
 
   async function submitWriteToken(event) {
@@ -165,6 +182,45 @@
               {/if}
               {opt.label}
             </button>
+          {/each}
+        </div>
+      </section>
+
+      <section class="settings-section">
+        <div class="section-header-row">
+          <div>
+            <h3 class="section-title">Display</h3>
+            <p class="section-desc">
+              Optional visual adjustments. All toggles are off by default to preserve the standard Trackio look.
+            </p>
+          </div>
+          <button
+            type="button"
+            class="reset-display-btn"
+            disabled={!hasCustomDisplaySettings}
+            onclick={resetDisplaySettings}
+          >
+            Reset defaults
+          </button>
+        </div>
+        <div class="display-toggles">
+          {#each DISPLAY_SETTING_OPTIONS as option}
+            {@const descId = `display-toggle-desc-${option.key}`}
+            <label class="display-toggle-row">
+              <span class="display-toggle-copy">
+                <span class="display-toggle-label">{option.label}</span>
+                <span id={descId} class="display-toggle-desc">{option.description}</span>
+              </span>
+              <input
+                type="checkbox"
+                role="switch"
+                class="display-switch"
+                checked={displaySettings[option.key]}
+                aria-describedby={descId}
+                onchange={(event) =>
+                  toggleDisplaySetting(option.key, event.currentTarget.checked)}
+              />
+            </label>
           {/each}
         </div>
       </section>
@@ -403,6 +459,105 @@
     background: var(--color-accent, #f97316);
     color: white;
     font-weight: 500;
+  }
+
+  .section-header-row {
+    display: flex;
+    align-items: flex-start;
+    justify-content: space-between;
+    gap: 12px;
+  }
+  .reset-display-btn {
+    flex-shrink: 0;
+    padding: 4px 10px;
+    border: 1px solid var(--border-color-primary, #e5e7eb);
+    border-radius: var(--radius-md, 4px);
+    background: var(--background-fill-primary, white);
+    color: var(--body-text-color-subdued, #6b7280);
+    font-size: var(--text-xs, 11px);
+    cursor: pointer;
+  }
+  .reset-display-btn:hover:not(:disabled) {
+    color: var(--body-text-color, #1f2937);
+    background: var(--background-fill-secondary, #f9fafb);
+  }
+  .reset-display-btn:disabled {
+    opacity: 0.45;
+    cursor: default;
+  }
+  .display-toggles {
+    display: flex;
+    flex-direction: column;
+    border: 1px solid var(--border-color-primary, #e5e7eb);
+    border-radius: var(--radius-lg, 8px);
+    overflow: hidden;
+  }
+  .display-toggle-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 16px;
+    padding: 10px 14px;
+    border-bottom: 1px solid var(--border-color-primary, #e5e7eb);
+    background: var(--background-fill-primary, white);
+    cursor: pointer;
+  }
+  .display-toggle-row:last-child {
+    border-bottom: none;
+  }
+  .display-toggle-row:hover {
+    background: var(--background-fill-secondary, #f9fafb);
+  }
+  .display-toggle-copy {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    min-width: 0;
+  }
+  .display-toggle-label {
+    font-size: var(--text-sm, 13px);
+    font-weight: 500;
+    color: var(--body-text-color, #1f2937);
+  }
+  .display-toggle-desc {
+    font-size: var(--text-xs, 11px);
+    color: var(--body-text-color-subdued, #6b7280);
+    line-height: 1.4;
+  }
+  .display-switch {
+    appearance: none;
+    position: relative;
+    width: 34px;
+    height: 20px;
+    flex-shrink: 0;
+    border: 1px solid var(--neutral-400, #9ca3af);
+    border-radius: 999px;
+    background: var(--border-color-primary, #d1d5db);
+    cursor: pointer;
+    transition: background-color 0.15s, border-color 0.15s;
+  }
+  .display-switch::after {
+    content: "";
+    position: absolute;
+    top: 2px;
+    left: 2px;
+    width: 14px;
+    height: 14px;
+    border-radius: 50%;
+    background: white;
+    box-shadow: 0 1px 2px rgb(0 0 0 / 20%);
+    transition: transform 0.15s;
+  }
+  .display-switch:checked {
+    background: var(--color-accent, #f97316);
+    border-color: var(--color-accent, #f97316);
+  }
+  .display-switch:checked::after {
+    transform: translateX(14px);
+  }
+  .display-switch:focus-visible {
+    outline: 2px solid var(--color-accent, #f97316);
+    outline-offset: 2px;
   }
 
   .project-selector {

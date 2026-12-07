@@ -1,0 +1,146 @@
+/* Independent optional display toggles — inert when all toggles are off. */
+
+html[data-display-condensed-font="true"] button,
+html[data-display-condensed-font="true"] input,
+html[data-display-condensed-font="true"] select,
+html[data-display-condensed-font="true"] textarea {
+  font-family: inherit;
+}
+
+/* Minimal borders (flat cards) */
+html[data-display-minimal-borders="true"] .accordion {
+  border-color: transparent;
+  border-radius: 0;
+  background: transparent;
+}
+
+html[data-display-minimal-borders="true"] .accordion-header {
+  border-bottom: 1px solid var(--border-color-primary, #e5e7eb);
+  background: transparent;
+}
+
+html[data-display-minimal-borders="true"] .plot-container,
+html[data-display-minimal-borders="true"] .gallery-item,
+html[data-display-minimal-borders="true"] .object-card,
+html[data-display-minimal-borders="true"] .commands-table,
+html[data-display-minimal-borders="true"] .agent-panel,
+html[data-display-minimal-borders="true"] .example-block {
+  border-color: transparent;
+  box-shadow: none;
+}
+
+html[data-display-minimal-borders="true"] .plot-container {
+  background: var(--background-fill-secondary, #f9fafb);
+}
+
+/* Compact density */
+html[data-display-compact-density="true"] .nav-link {
+  padding: 7px 12px;
+}
+
+html[data-display-compact-density="true"] .metrics-page,
+html[data-display-compact-density="true"] .system-page,
+html[data-display-compact-density="true"] .media-page,
+html[data-display-compact-density="true"] .settings-page,
+html[data-display-compact-density="true"] .runs-page {
+  padding: 12px 16px;
+}
+
+html[data-display-compact-density="true"] .accordion {
+  margin-bottom: 8px;
+}
+
+html[data-display-compact-density="true"] .accordion-header {
+  padding: 6px 10px;
+}
+
+html[data-display-compact-density="true"] .accordion-body {
+  padding: 0 10px 10px;
+}
+
+html[data-display-compact-density="true"] .plot-grid {
+  --plot-gap: 10px;
+  gap: 10px;
+}
+
+html[data-display-compact-density="true"] .plot-container {
+  padding: 8px;
+}
+
+html[data-display-compact-density="true"] .gallery {
+  gap: 8px;
+}
+
+html[data-display-compact-density="true"] .gallery-item,
+html[data-display-compact-density="true"] .object-card {
+  padding: 6px;
+  gap: 4px;
+}
+
+html[data-display-compact-density="true"] .runs-table th,
+html[data-display-compact-density="true"] .runs-table td {
+  padding: 5px 8px;
+}
+
+html[data-display-compact-density="true"] .settings-section {
+  margin-bottom: 20px;
+}
+
+html[data-display-compact-density="true"] .command-row {
+  padding: 6px 10px;
+}
+
+/* Neutral palette: desaturate branded logos */
+html[data-display-neutral-palette="true"] .logo-section .logo,
+html[data-display-neutral-palette="true"] .app-header img {
+  filter: grayscale(1);
+}
+
+/* Monotone loading indicator (standalone or implied by Neutral palette) */
+html[data-display-monotone-loading="true"] .trackio-loading .logo-base .logo-img,
+html[data-display-neutral-palette="true"] .trackio-loading .logo-base .logo-img {
+  filter: grayscale(1);
+  opacity: 0.45;
+}
+
+html[data-display-monotone-loading="true"] .trackio-loading .logo-overlay .logo-img,
+html[data-display-neutral-palette="true"] .trackio-loading .logo-overlay .logo-img {
+  filter: grayscale(1);
+  opacity: 1;
+}
+
+html[data-display-monotone-loading="true"] .trackio-loading .loading-label,
+html[data-display-neutral-palette="true"] .trackio-loading .loading-label {
+  position: static;
+  width: auto;
+  height: auto;
+  margin: 0;
+  overflow: visible;
+  clip: auto;
+  white-space: normal;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  html[data-display-monotone-loading="true"] .trackio-loading .logo-base .logo-img,
+  html[data-display-neutral-palette="true"] .trackio-loading .logo-base .logo-img {
+    opacity: 1;
+  }
+}
+
+/* Hide logo */
+html[data-display-hide-logo="true"] .logo-section,
+html[data-display-hide-logo="true"] .app-header img {
+  display: none;
+}
+
+html[data-display-hide-logo="true"] .shell-header {
+  padding-top: 18px;
+}
+
+html[data-display-hide-logo="true"] .trackio-loading .logo-stack {
+  display: none;
+}
+
+html[data-display-hide-logo="true"] .trackio-loading .loading-spinner {
+  display: block;
+}
