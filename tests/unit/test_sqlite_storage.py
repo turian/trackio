@@ -3,6 +3,7 @@ import multiprocessing
 import os
 import platform
 import random
+import shutil
 import sqlite3
 import tempfile
 import threading
@@ -1261,18 +1262,19 @@ def test_import_from_parquet_omits_sparse_nulls_and_preserves_falsy_and_nested_v
     assert "train/loss" not in logs_b[0]
 
 
-def test_import_from_parquet_preserves_explicit_nulls_while_omitting_padding(
+def test_import_from_parquet_omits_top_level_nulls_without_format_changes(
     temp_dir, monkeypatch
 ):
+    import pyarrow as pa
     import pyarrow.parquet as pq
 
-    project = "proj_explicit_nulls"
+    project = "proj_top_level_nulls"
     SQLiteStorage.bulk_log(
         project,
         "run_a",
         [{"loss": None}, {"loss": 0.5}],
         steps=[0, 1],
-        config={"_Group": None, "schedule": None},
+        config={"_Group": None, "lr": 1e-3},
         run_id="rid_a",
     )
     SQLiteStorage.bulk_log(
@@ -1280,7 +1282,7 @@ def test_import_from_parquet_preserves_explicit_nulls_while_omitting_padding(
         "run_b",
         [{"other_metric": 1.0}],
         steps=[0],
-        config={"_Group": "exp-1", "lr": 1e-3},
+        config={"_Group": "exp-1", "lr": 3e-4},
         run_id="rid_b",
     )
     SQLiteStorage.bulk_log_system(
@@ -1289,26 +1291,20 @@ def test_import_from_parquet_preserves_explicit_nulls_while_omitting_padding(
         [{"gpu/0/temp": None}, {"gpu/0/temp": 62.0}],
         run_id="rid_a",
     )
-    SQLiteStorage.bulk_log_system(
-        project,
-        "run_b",
-        [{"cpu/0/util": 25.0}],
-        run_id="rid_b",
-    )
 
     monkeypatch.setattr(SQLiteStorage, "_dataset_import_attempted", True)
     SQLiteStorage.export_to_parquet()
 
-    static_dir = Path(temp_dir) / "static_export"
-    SQLiteStorage.export_for_static_space(project, static_dir)
-    for static_pq in [
-        static_dir / "metrics.parquet",
-        static_dir / "aux" / "system_metrics.parquet",
-        static_dir / "aux" / "configs.parquet",
+    for pq_path in [
+        Path(temp_dir) / f"{project}.parquet",
+        Path(temp_dir) / f"{project}_system.parquet",
+        Path(temp_dir) / f"{project}_configs.parquet",
     ]:
-        assert (
-            "__trackio_null_keys__" not in pq.ParquetFile(static_pq).schema_arrow.names
-        )
+        pf = pq.ParquetFile(pq_path)
+        assert "__trackio_null_keys__" not in pf.schema_arrow.names
+        metadata = pf.schema_arrow.metadata or {}
+        assert b"trackio.parquet_format" not in metadata
+        assert b"trackio.null_keys_column" not in metadata
 
     db_path = SQLiteStorage.get_project_db_path(project)
     os.unlink(db_path)
@@ -1316,42 +1312,23 @@ def test_import_from_parquet_preserves_explicit_nulls_while_omitting_padding(
     SQLiteStorage.import_from_parquet()
 
     loss_values = SQLiteStorage.get_metric_values(project, "run_a", "loss")
-    assert [(row["step"], row["value"]) for row in loss_values] == [
-        (0, None),
-        (1, 0.5),
-    ]
+    assert [(row["step"], row["value"]) for row in loss_values] == [(1, 0.5)]
     assert SQLiteStorage.get_metric_values(project, "run_a", "other_metric") == []
     assert SQLiteStorage.get_metric_values(project, "run_b", "loss") == []
 
-    assert SQLiteStorage.get_run_config(project, "run_a") == {
-        "_Group": None,
-        "schedule": None,
-    }
+    assert SQLiteStorage.get_run_config(project, "run_a") == {"lr": 1e-3}
     assert SQLiteStorage.get_run_config(project, "run_b") == {
         "_Group": "exp-1",
-        "lr": 1e-3,
+        "lr": 3e-4,
     }
 
     sys_a = SQLiteStorage.get_system_logs(project, "run_a")
     assert len(sys_a) == 2
-    assert sys_a[0]["gpu/0/temp"] is None
-    assert "cpu/0/util" not in sys_a[0]
+    assert "gpu/0/temp" not in sys_a[0]
     assert sys_a[1]["gpu/0/temp"] == 62.0
-    assert "cpu/0/util" not in sys_a[1]
-    assert SQLiteStorage.get_all_system_metrics_for_run(project, run="run_a") == [
-        "gpu/0/temp"
-    ]
-    assert SQLiteStorage.get_all_system_metrics_for_run(project, run="run_b") == [
-        "cpu/0/util"
-    ]
 
-
-def test_import_from_parquet_legacy_flattened_without_null_keys_omits_nulls(temp_dir):
-    import pyarrow as pa
-    import pyarrow.parquet as pq
-
-    project = "proj_legacy_flattened"
-    parquet_path = Path(temp_dir) / f"{project}.parquet"
+    legacy_project = "proj_legacy_flattened"
+    legacy_parquet_path = Path(temp_dir) / f"{legacy_project}.parquet"
     table = pa.table(
         {
             "id": pa.array([1, 2], type=pa.int64()),
@@ -1369,11 +1346,11 @@ def test_import_from_parquet_legacy_flattened_without_null_keys_omits_nulls(temp
             ),
         }
     )
-    pq.write_table(table, parquet_path)
+    pq.write_table(table, legacy_parquet_path)
 
     SQLiteStorage.import_from_parquet()
 
-    logs = SQLiteStorage.get_logs(project, run="run1")
+    logs = SQLiteStorage.get_logs(legacy_project, run="run1")
     assert len(logs) == 2
     assert set(logs[0].keys()) == {"loss", "timestamp", "step"}
     assert logs[1]["sparse_audio"] == {"_type": "trackio.audio", "caption": None}
@@ -1674,109 +1651,299 @@ def test_import_parquet_json_table_multi_batch_and_rollback(temp_dir):
     assert SQLiteStorage.get_logs(project, run="run2") == []
 
 
-def test_import_from_parquet_null_keys_metadata_avoids_user_key_collisions(
+def test_import_from_parquet_preserves_uncheckpointed_wal_row_on_invalid_parquet(
+    temp_dir,
+):
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    src_project = "proj_wal_src"
+    SQLiteStorage.bulk_log(
+        src_project, "seed_run", [{"loss": 1.0}], steps=[0], run_id="seed_rid"
+    )
+    src_db_path = SQLiteStorage.get_project_db_path(src_project)
+
+    # Create a committed row that resides strictly in the uncheckpointed -wal file.
+    conn_hold = sqlite3.connect(str(src_db_path))
+    conn_writer = sqlite3.connect(str(src_db_path))
+    try:
+        conn_hold.execute("PRAGMA journal_mode = WAL")
+        conn_hold.execute("SELECT COUNT(*) FROM metrics").fetchone()
+        conn_writer.execute("PRAGMA wal_autocheckpoint = 0")
+        conn_writer.execute(
+            """
+            INSERT INTO metrics (run_id, timestamp, run_name, step, metrics)
+            VALUES (?, ?, ?, ?, ?)
+            """,
+            (
+                "wal_rid",
+                "2026-01-01T00:00:10+00:00",
+                "wal_run",
+                1,
+                orjson.dumps({"loss": 2.5}),
+            ),
+        )
+        conn_writer.commit()
+        conn_writer.close()
+
+        src_wal_path = Path(str(src_db_path) + "-wal")
+        assert src_wal_path.exists() and src_wal_path.stat().st_size > 0
+
+        # Copy db + wal into a target project with zero open connections.
+        project = "proj_wal_target"
+        db_path = SQLiteStorage.get_project_db_path(project)
+        shutil.copy2(src_db_path, db_path)
+        shutil.copy2(src_wal_path, Path(str(db_path) + "-wal"))
+
+        # Prove the committed row is absent from the main .db file without -wal.
+        db_only_path = Path(temp_dir) / "verify_db_only.db"
+        shutil.copy2(src_db_path, db_only_path)
+        with sqlite3.connect(str(db_only_path)) as verify_conn:
+            wal_rows = verify_conn.execute(
+                "SELECT step FROM metrics WHERE run_name = 'wal_run'"
+            ).fetchall()
+            assert wal_rows == []
+    finally:
+        conn_hold.close()
+
+    parquet_path = Path(temp_dir) / f"{project}.parquet"
+    dup_table = pa.Table.from_arrays(
+        [
+            pa.array([1], type=pa.int64()),
+            pa.array(["r1"], type=pa.string()),
+            pa.array(["2026-01-01T00:00:00+00:00"], type=pa.string()),
+            pa.array(["run1"], type=pa.string()),
+            pa.array([0], type=pa.int64()),
+            pa.array([0.5], type=pa.float64()),
+            pa.array([0.6], type=pa.float64()),
+        ],
+        names=["id", "run_id", "timestamp", "run_name", "step", "loss", "loss"],
+    )
+    pq.write_table(dup_table, parquet_path)
+
+    with pytest.raises(ValueError, match="Duplicate column names"):
+        SQLiteStorage.import_from_parquet()
+
+    # The committed WAL row must survive rejection of the invalid Parquet file.
+    wal_logs = SQLiteStorage.get_logs(project, run="wal_run")
+    assert len(wal_logs) == 1
+    assert wal_logs[0]["step"] == 1
+    assert wal_logs[0]["loss"] == 2.5
+
+    # Also verify mid-import rollback via import_from_parquet() against a fresh
+    # uncheckpointed WAL copy preserves the committed WAL row.
+    rollback_project = "proj_wal_rollback"
+    rollback_db_path = SQLiteStorage.get_project_db_path(rollback_project)
+    shutil.copy2(src_db_path, rollback_db_path)
+    # Recreate a fresh uncheckpointed WAL on rollback_db_path.
+    conn_hold2 = sqlite3.connect(str(rollback_db_path))
+    conn_writer2 = sqlite3.connect(str(rollback_db_path))
+    try:
+        conn_hold2.execute("PRAGMA journal_mode = WAL")
+        conn_hold2.execute("SELECT COUNT(*) FROM metrics").fetchone()
+        conn_writer2.execute("PRAGMA wal_autocheckpoint = 0")
+        conn_writer2.execute(
+            """
+            INSERT INTO metrics (run_id, timestamp, run_name, step, metrics)
+            VALUES (?, ?, ?, ?, ?)
+            """,
+            (
+                "wal_rid_2",
+                "2026-01-01T00:00:20+00:00",
+                "wal_run_2",
+                2,
+                orjson.dumps({"loss": 3.5}),
+            ),
+        )
+        conn_writer2.commit()
+        conn_writer2.close()
+        wal2_path = Path(str(rollback_db_path) + "-wal")
+        assert wal2_path.exists() and wal2_path.stat().st_size > 0
+        # Write a bad parquet file that fails mid-import with IntegrityError.
+        rollback_parquet_path = Path(temp_dir) / f"{rollback_project}.parquet"
+        bad_integrity_table = pa.table(
+            {
+                "id": pa.array([1], type=pa.int64()),
+                "run_id": pa.array([None], type=pa.string()),
+                "timestamp": pa.array(["2026-01-01T00:00:00+00:00"], type=pa.string()),
+                "run_name": pa.array(["bad_run"], type=pa.string()),
+                "step": pa.array([0], type=pa.int64()),
+                "loss": pa.array([0.1], type=pa.float64()),
+            }
+        )
+        pq.write_table(bad_integrity_table, rollback_parquet_path)
+        # Remove the earlier invalid parquet so import_from_parquet reaches rollback_project.
+        os.unlink(parquet_path)
+        with pytest.raises(sqlite3.IntegrityError):
+            SQLiteStorage.import_from_parquet()
+    finally:
+        conn_hold2.close()
+
+    wal_logs_after_rollback = SQLiteStorage.get_logs(rollback_project, run="wal_run_2")
+    assert len(wal_logs_after_rollback) == 1
+    assert wal_logs_after_rollback[0]["step"] == 2
+    assert wal_logs_after_rollback[0]["loss"] == 3.5
+
+
+def test_import_from_parquet_handles_user_metrics_and_config_column_collisions(
     temp_dir, monkeypatch
 ):
     import pyarrow as pa
     import pyarrow.parquet as pq
 
-    project = "proj_null_keys_collision"
+    project = "proj_col_collision"
     SQLiteStorage.bulk_log(
         project,
         "run_a",
-        [{"loss": 0.5}],
-        steps=[0],
-        config={"_Group": None, "lr": 0.01, "schedule": None},
+        [{"metrics": None, "loss": 0.5}, {"loss": 0.25}],
+        steps=[0, 1],
+        config={"config": None, "lr": 0.1},
         run_id="rid_a",
     )
     SQLiteStorage.bulk_log(
         project,
         "run_b",
-        [{"loss": 0.2}],
+        [{"metrics": 0.9, "loss": 0.1}],
         steps=[0],
-        config={"config": None, "lr": 0.1},
+        config={"config": "v2", "lr": 0.01},
         run_id="rid_b",
     )
     SQLiteStorage.bulk_log_system(
         project,
         "run_a",
-        [{"__trackio_null_keys__": 7, "cpu": 30, "gpu": None}],
+        [{"metrics": None, "cpu": 40.0}, {"metrics": 12.5, "cpu": 50.0}],
         run_id="rid_a",
     )
 
     monkeypatch.setattr(SQLiteStorage, "_dataset_import_attempted", True)
     SQLiteStorage.export_to_parquet()
 
-    static_dir = Path(temp_dir) / "static_collision"
-    SQLiteStorage.export_for_static_space(project, static_dir)
-    static_sys = pq.read_table(
-        static_dir / "aux" / "system_metrics.parquet"
-    ).to_pylist()
-    assert len(static_sys) == 1
-    assert static_sys[0]["__trackio_null_keys__"] == 7
-    assert static_sys[0]["cpu"] == 30
-    assert (
-        pq.ParquetFile(
-            static_dir / "aux" / "system_metrics.parquet"
-        ).schema_arrow.metadata
-        or {}
-    ).get(b"trackio.null_keys_column") is None
-
     db_path = SQLiteStorage.get_project_db_path(project)
     os.unlink(db_path)
 
     SQLiteStorage.import_from_parquet()
 
-    sys_logs = SQLiteStorage.get_system_logs(project, "run_a")
-    assert len(sys_logs) == 1
-    assert sys_logs[0]["__trackio_null_keys__"] == 7
-    assert sys_logs[0]["cpu"] == 30
-    assert sys_logs[0]["gpu"] is None
-    assert "gpu" in sys_logs[0]
+    logs_a = SQLiteStorage.get_logs(project, run="run_a")
+    assert [(row["step"], row["loss"]) for row in logs_a] == [(0, 0.5), (1, 0.25)]
+    assert "metrics" not in logs_a[0]
+    assert "metrics" not in logs_a[1]
 
-    cfg_a = SQLiteStorage.get_run_config(project, "run_a")
-    assert cfg_a == {"_Group": None, "lr": 0.01, "schedule": None}
-    assert list(cfg_a.keys()) == ["_Group", "lr", "schedule"]
+    logs_b = SQLiteStorage.get_logs(project, run="run_b")
+    assert len(logs_b) == 1
+    assert logs_b[0]["metrics"] == 0.9
+    assert logs_b[0]["loss"] == 0.1
 
-    cfg_b = SQLiteStorage.get_run_config(project, "run_b")
-    assert cfg_b == {"config": None, "lr": 0.1}
-    assert list(cfg_b.keys()) == ["lr", "config"]
+    assert SQLiteStorage.get_run_config(project, "run_a") == {"lr": 0.1}
+    assert SQLiteStorage.get_run_config(project, "run_b") == {
+        "config": "v2",
+        "lr": 0.01,
+    }
 
-    legacy_project = "proj_legacy_unmarked_col"
-    legacy_sys_pq = Path(temp_dir) / f"{legacy_project}_system.parquet"
-    legacy_metrics_pq = Path(temp_dir) / f"{legacy_project}.parquet"
+    sys_a = SQLiteStorage.get_system_logs(project, "run_a")
+    assert len(sys_a) == 2
+    assert sys_a[0]["cpu"] == 40.0
+    assert "metrics" not in sys_a[0]
+    assert sys_a[1]["metrics"] == 12.5
+    assert sys_a[1]["cpu"] == 50.0
+
+    # Exact all-null "metrics" / "config" column alongside sibling payload columns
+    # (Arrow null-typed column) must stay in the flattened branch and preserve siblings.
+    all_null_collision_project = "proj_all_null_col_collision"
+    SQLiteStorage.bulk_log(
+        all_null_collision_project,
+        "run_a",
+        [{"metrics": None, "loss": 0.5}, {"loss": 0.25}],
+        steps=[0, 1],
+        config={"config": None, "lr": 0.1},
+        run_id="rid_a",
+    )
+    SQLiteStorage.export_to_parquet()
+    os.unlink(SQLiteStorage.get_project_db_path(all_null_collision_project))
+
+    SQLiteStorage.import_from_parquet()
+
+    null_col_logs = SQLiteStorage.get_logs(all_null_collision_project, run="run_a")
+    assert [(row["step"], row["loss"]) for row in null_col_logs] == [
+        (0, 0.5),
+        (1, 0.25),
+    ]
+    assert SQLiteStorage.get_run_config(all_null_collision_project, "run_a") == {
+        "lr": 0.1
+    }
+
+    # Single user metric named "metrics" (numeric or plain string) and single
+    # config key named "config" (plain string) without sibling columns must NOT
+    # be misclassified as legacy unflattened JSON blobs.
+    solo_num_project = "proj_solo_metrics_num"
+    SQLiteStorage.bulk_log(
+        solo_num_project,
+        "run_1",
+        [{"metrics": 1.5}],
+        steps=[0],
+        config={"config": 42},
+        run_id="rid_1",
+    )
+    solo_str_project = "proj_solo_metrics_str"
+    SQLiteStorage.bulk_log(
+        solo_str_project,
+        "run_1",
+        [{"metrics": "accuracy"}],
+        steps=[0],
+        config={"config": "baseline"},
+        run_id="rid_1",
+    )
+    SQLiteStorage.export_to_parquet()
+    for p in (solo_num_project, solo_str_project):
+        os.unlink(SQLiteStorage.get_project_db_path(p))
+
+    SQLiteStorage.import_from_parquet()
+
+    assert SQLiteStorage.get_logs(solo_num_project, run="run_1")[0]["metrics"] == 1.5
+    assert SQLiteStorage.get_run_config(solo_num_project, "run_1") == {"config": 42}
+    assert (
+        SQLiteStorage.get_logs(solo_str_project, run="run_1")[0]["metrics"]
+        == "accuracy"
+    )
+    assert SQLiteStorage.get_run_config(solo_str_project, "run_1") == {
+        "config": "baseline"
+    }
+
+    # True legacy unflattened JSON columns (bytes/str JSON objects with no
+    # sibling payload columns) still import properly for both metrics and configs.
+    legacy_project = "proj_legacy_unflattened_bytes"
     pq.write_table(
         pa.table(
             {
-                "id": pa.array([1], type=pa.int64()),
-                "run_id": pa.array(["rid_l"], type=pa.string()),
-                "timestamp": pa.array(["2026-01-01T00:00:00+00:00"], type=pa.string()),
-                "run_name": pa.array(["run_l"], type=pa.string()),
-                "step": pa.array([0], type=pa.int64()),
-                "loss": pa.array([0.1], type=pa.float64()),
+                "id": pa.array([1, 2], type=pa.int64()),
+                "run_id": pa.array(["rid_1", "rid_1"], type=pa.string()),
+                "timestamp": pa.array(
+                    ["2026-01-01T00:00:00+00:00", "2026-01-01T00:00:01+00:00"],
+                    type=pa.string(),
+                ),
+                "run_name": pa.array(["run_1", "run_1"], type=pa.string()),
+                "step": pa.array([0, 1], type=pa.int64()),
+                "metrics": pa.array([b'{"loss": 0.25}', None], type=pa.binary()),
             }
         ),
-        legacy_metrics_pq,
+        Path(temp_dir) / f"{legacy_project}.parquet",
     )
     pq.write_table(
         pa.table(
             {
                 "id": pa.array([1], type=pa.int64()),
-                "run_id": pa.array(["rid_l"], type=pa.string()),
-                "timestamp": pa.array(["2026-01-01T00:00:00+00:00"], type=pa.string()),
-                "run_name": pa.array(["run_l"], type=pa.string()),
-                "__trackio_null_keys__": pa.array(
-                    [["ghost"]], type=pa.list_(pa.string())
-                ),
-                "cpu": pa.array([30], type=pa.int64()),
+                "run_id": pa.array(["rid_1"], type=pa.string()),
+                "run_name": pa.array(["run_1"], type=pa.string()),
+                "config": pa.array(['{"lr": 0.001}'], type=pa.string()),
+                "created_at": pa.array(["2026-01-01T00:00:00+00:00"], type=pa.string()),
             }
         ),
-        legacy_sys_pq,
+        Path(temp_dir) / f"{legacy_project}_configs.parquet",
     )
 
     SQLiteStorage.import_from_parquet()
-    legacy_sys = SQLiteStorage.get_system_logs(legacy_project, "run_l")
-    assert len(legacy_sys) == 1
-    assert legacy_sys[0]["__trackio_null_keys__"] == ["ghost"]
-    assert legacy_sys[0]["cpu"] == 30
-    assert "ghost" not in legacy_sys[0]
+
+    legacy_logs = SQLiteStorage.get_logs(legacy_project, run="run_1")
+    assert len(legacy_logs) == 2
+    assert legacy_logs[0]["loss"] == 0.25
+    assert set(legacy_logs[1].keys()) == {"timestamp", "step"}
+    assert SQLiteStorage.get_run_config(legacy_project, "run_1") == {"lr": 0.001}
