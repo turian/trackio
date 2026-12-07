@@ -619,9 +619,7 @@ def upload_db_to_space(
     assert_can_write_metrics(request, hf_token)
     uploaded_path = consume_uploaded_temp_file(request, uploaded_db)
     try:
-        db_project_path = SQLiteStorage.get_project_db_path(project)
-        os.makedirs(os.path.dirname(db_project_path), exist_ok=True)
-        shutil.copy(uploaded_path, db_project_path)
+        SQLiteStorage.replace_project_db(project, uploaded_path)
     finally:
         cleanup_uploaded_temp_file(uploaded_path)
 

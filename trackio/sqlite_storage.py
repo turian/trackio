@@ -5,6 +5,7 @@ import os
 import shutil
 import sqlite3
 import sys
+import tempfile
 import time
 import uuid
 from collections.abc import Callable, Generator, Sequence
@@ -175,6 +176,17 @@ def _get_or_create_persistent_conn(
         return conn
 
 
+def _close_persistent_connection(db_path: Path) -> None:
+    key = str(db_path)
+    with _persistent_lock:
+        conn = _persistent_connections.pop(key, None)
+    if conn is not None:
+        try:
+            conn.close()
+        except sqlite3.Error:
+            pass
+
+
 def _close_all_persistent_connections() -> None:
     with _persistent_lock:
         for conn in _persistent_connections.values():
@@ -247,21 +259,56 @@ class ProcessLock:
             self.lockfile.close()
 
 
+_RUN_REVISIONS_TABLE = "run_revisions"
+_RUN_REVISIONS_TRIGGERS = (
+    "trg_metrics_run_rev_insert",
+    "trg_metrics_run_rev_delete",
+    "trg_metrics_run_rev_update",
+    "trg_metrics_run_rev_update_new",
+)
+_RUN_REVISIONS_REQUIRED_OBJECTS = frozenset(
+    {
+        ("table", _RUN_REVISIONS_TABLE),
+        *(("trigger", name) for name in _RUN_REVISIONS_TRIGGERS),
+    }
+)
+
+_LOGS_READ_CACHE_TOKEN = tuple[int, tuple[int, int], int]
+_LOGS_READ_CACHE_KEY = tuple[str, str, int | None, bool]
 _LOGS_READ_CACHE: dict[
-    tuple[Any, ...], tuple[tuple[int, int], list[dict[str, Any]]]
+    _LOGS_READ_CACHE_KEY, tuple[_LOGS_READ_CACHE_TOKEN, list[dict[str, Any]]]
 ] = {}
 _LOGS_READ_CACHE_LOCK = Lock()
 _DB_WRITE_GENERATIONS: dict[str, int] = {}
+_DB_INSTANCE_EPOCHS: dict[str, int] = {}
 _LOGS_READ_CACHE_MAX_KEYS = 512
 _LOGS_READ_CACHE_MAX_ROWS_PER_ENTRY = 4000
 _METRIC_BUDGET_REFINEMENT_PASSES = 4
+_METRIC_FETCH_BATCH_SIZE = 1024
+
+
+def _logs_read_cache_enabled() -> bool:
+    v = os.environ.get("TRACKIO_DISABLE_LOGS_CACHE", "").strip().lower()
+    return v not in ("1", "true", "yes")
 
 
 def _spaces_logs_read_cache_enabled() -> bool:
     if not on_spaces():
         return False
-    v = os.environ.get("TRACKIO_DISABLE_LOGS_CACHE", "").strip().lower()
-    return v not in ("1", "true", "yes")
+    return _logs_read_cache_enabled()
+
+
+def _db_file_identity(db_path: Path) -> tuple[int, int] | None:
+    try:
+        st = db_path.stat()
+        return (st.st_dev, st.st_ino)
+    except OSError:
+        return None
+
+
+def _get_db_instance_epoch(db_key: str) -> int:
+    with _LOGS_READ_CACHE_LOCK:
+        return _DB_INSTANCE_EPOCHS.get(db_key, 0)
 
 
 def _sqlite_db_invalidation_mtime_ns(db_path: Path) -> int | None:
@@ -284,6 +331,27 @@ def _bump_db_write_generation(db_path: Path) -> None:
         _DB_WRITE_GENERATIONS[key] = _DB_WRITE_GENERATIONS.get(key, 0) + 1
 
 
+def _invalidate_db_caches(db_path: Path, *, project: str | None = None) -> None:
+    db_key = str(db_path)
+    with _LOGS_READ_CACHE_LOCK:
+        _DB_INSTANCE_EPOCHS[db_key] = _DB_INSTANCE_EPOCHS.get(db_key, 0) + 1
+        _DB_WRITE_GENERATIONS[db_key] = _DB_WRITE_GENERATIONS.get(db_key, 0) + 1
+        stale_log_keys = [k for k in _LOGS_READ_CACHE if k[0] == db_key]
+        for k in stale_log_keys:
+            del _LOGS_READ_CACHE[k]
+        if project is not None:
+            canonical = canonical_project_name(project)
+            stale_sys_keys = [
+                k
+                for k in _SYSTEM_LOGS_READ_CACHE
+                if len(k) > 1 and canonical_project_name(str(k[1])) == canonical
+            ]
+            for k in stale_sys_keys:
+                del _SYSTEM_LOGS_READ_CACHE[k]
+        else:
+            _SYSTEM_LOGS_READ_CACHE.clear()
+
+
 def _logs_read_cache_token(db_path: Path) -> tuple[int, int] | None:
     mtime_ns = _sqlite_db_invalidation_mtime_ns(db_path)
     if mtime_ns is None:
@@ -293,30 +361,26 @@ def _logs_read_cache_token(db_path: Path) -> tuple[int, int] | None:
 
 
 def _logs_read_cache_key(
-    project: str,
-    run: str | None,
-    run_id: str | None,
+    db_path: Path,
+    run_id: str,
     max_points: int | None,
     *,
     scalar_only: bool = False,
-) -> tuple[Any, ...]:
+) -> _LOGS_READ_CACHE_KEY:
+    normalized_max_points = (
+        max_points if (max_points is not None and max_points >= 1) else None
+    )
     return (
-        project,
-        run or "",
-        run_id or "",
-        max_points if max_points is not None else -1,
+        str(db_path),
+        run_id,
+        normalized_max_points,
         bool(scalar_only),
     )
 
 
 def _logs_read_cache_get(
-    db_path: Path, key: tuple[Any, ...]
+    key: _LOGS_READ_CACHE_KEY, token: _LOGS_READ_CACHE_TOKEN
 ) -> list[dict[str, Any]] | None:
-    if not _spaces_logs_read_cache_enabled():
-        return None
-    token = _logs_read_cache_token(db_path)
-    if token is None:
-        return None
     with _LOGS_READ_CACHE_LOCK:
         item = _LOGS_READ_CACHE.get(key)
         if item is None:
@@ -325,24 +389,125 @@ def _logs_read_cache_get(
         if cached_token != token:
             del _LOGS_READ_CACHE[key]
             return None
+        # Refresh recency for LRU eviction.
+        del _LOGS_READ_CACHE[key]
+        _LOGS_READ_CACHE[key] = item
     return [{**d} for d in logs]
 
 
 def _logs_read_cache_put(
-    db_path: Path, key: tuple[Any, ...], logs: list[dict[str, Any]]
+    db_path: Path,
+    key: _LOGS_READ_CACHE_KEY,
+    token: _LOGS_READ_CACHE_TOKEN,
+    logs: list[dict[str, Any]],
 ) -> None:
-    if not _spaces_logs_read_cache_enabled():
-        return
     if len(logs) > _LOGS_READ_CACHE_MAX_ROWS_PER_ENTRY:
         return
-    token = _logs_read_cache_token(db_path)
-    if token is None:
+    if _db_file_identity(db_path) != token[1]:
         return
     snapshot = [{**d} for d in logs]
+    db_key = str(db_path)
     with _LOGS_READ_CACHE_LOCK:
+        if _DB_INSTANCE_EPOCHS.get(db_key, 0) != token[0]:
+            return
+        if key in _LOGS_READ_CACHE:
+            del _LOGS_READ_CACHE[key]
         while len(_LOGS_READ_CACHE) >= _LOGS_READ_CACHE_MAX_KEYS:
             _LOGS_READ_CACHE.pop(next(iter(_LOGS_READ_CACHE)))
         _LOGS_READ_CACHE[key] = (token, snapshot)
+
+
+@contextmanager
+def _read_snapshot(conn: sqlite3.Connection) -> Generator[None, None, None]:
+    started = not conn.in_transaction
+    if started:
+        conn.execute("BEGIN")
+    try:
+        yield
+    finally:
+        if started and conn.in_transaction:
+            conn.rollback()
+
+
+class _StreamingMetricGroup:
+    """Provisional power-of-2 stride sampler for a single metric signature group."""
+
+    __slots__ = (
+        "count",
+        "stride",
+        "stride_mask",
+        "retained",
+        "last_idx",
+        "last_ts",
+        "last_step",
+        "last_metrics",
+        "max_points",
+    )
+
+    def __init__(self, max_points: int) -> None:
+        self.count = 0
+        self.stride = 1
+        self.stride_mask = 0
+        self.retained: list[tuple[int, Any, Any, dict[str, Any]]] = []
+        self.last_idx = 0
+        self.last_ts: Any = None
+        self.last_step: Any = None
+        self.last_metrics: dict[str, Any] = {}
+        self.max_points = max_points
+
+    def add(
+        self,
+        row_index: int,
+        timestamp: Any,
+        step: Any,
+        metrics_dict: dict[str, Any],
+    ) -> None:
+        idx = self.count
+        self.last_idx = row_index
+        self.last_ts = timestamp
+        self.last_step = step
+        self.last_metrics = metrics_dict
+        if self.max_points >= 2:
+            if (idx & self.stride_mask) == 0:
+                self.retained.append((row_index, timestamp, step, metrics_dict))
+            new_count = idx + 1
+            self.count = new_count
+            if new_count > self.max_points:
+                anchored = new_count - 1
+                stride = self.stride
+                if (anchored + stride - 1) // stride > self.max_points - 1:
+                    while (anchored + stride - 1) // stride > self.max_points - 1:
+                        stride *= 2
+                        self.retained = self.retained[::2]
+                    self.stride = stride
+                    self.stride_mask = stride - 1
+        else:
+            self.count = idx + 1
+
+    def select(self, budget: int) -> list[tuple[int, Any, Any, dict[str, Any]]]:
+        count = self.count
+        if budget < 1 or count == 0:
+            return []
+        last = (self.last_idx, self.last_ts, self.last_step, self.last_metrics)
+        if budget == 1:
+            return [last]
+        if count <= budget:
+            return self.retained
+
+        target_stride = 1
+        anchored = count - 1
+        while (anchored + target_stride - 1) // target_stride > budget - 1:
+            target_stride *= 2
+
+        step = target_stride // self.stride
+        limit = (
+            len(self.retained) - 1
+            if (anchored & self.stride_mask) == 0
+            else len(self.retained)
+        )
+        sampled = self.retained[0:limit:step]
+        sampled.append(last)
+        return sampled
 
 
 _SYSTEM_LOGS_READ_CACHE: dict[
@@ -1028,9 +1193,109 @@ class SQLiteStorage:
                         """CREATE INDEX IF NOT EXISTS idx_metrics_run_record
                         ON metrics(run_id, run_name, timestamp)"""
                     )
+                    SQLiteStorage._ensure_run_revisions_schema(cursor)
 
                 conn.commit()
         return db_path
+
+    @staticmethod
+    def _ensure_run_revisions_schema(cursor: sqlite3.Cursor) -> None:
+        cursor.execute(
+            """
+            CREATE TABLE IF NOT EXISTS run_revisions (
+                run_id TEXT PRIMARY KEY,
+                rev INTEGER NOT NULL DEFAULT 0
+            )
+            """
+        )
+        cursor.execute(
+            """
+            CREATE TRIGGER IF NOT EXISTS trg_metrics_run_rev_insert
+            AFTER INSERT ON metrics
+            BEGIN
+                INSERT INTO run_revisions(run_id, rev) VALUES (NEW.run_id, 1)
+                ON CONFLICT(run_id) DO UPDATE SET rev = rev + 1;
+            END
+            """
+        )
+        cursor.execute(
+            """
+            CREATE TRIGGER IF NOT EXISTS trg_metrics_run_rev_delete
+            AFTER DELETE ON metrics
+            BEGIN
+                INSERT INTO run_revisions(run_id, rev) VALUES (OLD.run_id, 1)
+                ON CONFLICT(run_id) DO UPDATE SET rev = rev + 1;
+            END
+            """
+        )
+        cursor.execute(
+            """
+            CREATE TRIGGER IF NOT EXISTS trg_metrics_run_rev_update
+            AFTER UPDATE ON metrics
+            BEGIN
+                INSERT INTO run_revisions(run_id, rev) VALUES (OLD.run_id, 1)
+                ON CONFLICT(run_id) DO UPDATE SET rev = rev + 1;
+            END
+            """
+        )
+        cursor.execute(
+            """
+            CREATE TRIGGER IF NOT EXISTS trg_metrics_run_rev_update_new
+            AFTER UPDATE ON metrics
+            WHEN NEW.run_id IS NOT OLD.run_id
+            BEGIN
+                INSERT INTO run_revisions(run_id, rev) VALUES (NEW.run_id, 1)
+                ON CONFLICT(run_id) DO UPDATE SET rev = rev + 1;
+            END
+            """
+        )
+
+    @staticmethod
+    def _has_run_revisions_schema(conn: sqlite3.Connection) -> bool:
+        placeholders = ",".join("?" for _ in _RUN_REVISIONS_TRIGGERS)
+        rows = conn.execute(
+            f"""
+            SELECT type, name FROM sqlite_master
+            WHERE (type = 'table' AND name = ?)
+               OR (type = 'trigger' AND tbl_name = 'metrics' AND name IN ({placeholders}))
+            """,
+            (_RUN_REVISIONS_TABLE, *_RUN_REVISIONS_TRIGGERS),
+        ).fetchall()
+        found = {(row[0], row[1]) for row in rows}
+        return _RUN_REVISIONS_REQUIRED_OBJECTS.issubset(found)
+
+    @staticmethod
+    def replace_project_db(project: str, source_path: str | Path) -> Path:
+        """Atomically replace a project's SQLite database file and invalidate caches."""
+        db_path = SQLiteStorage.get_project_db_path(project)
+        db_path.parent.mkdir(parents=True, exist_ok=True)
+        with SQLiteStorage._get_process_lock(project):
+            with _get_db_access_lock(db_path):
+                _close_persistent_connection(db_path)
+                tmp_fd, tmp_name = tempfile.mkstemp(
+                    prefix=f".{db_path.name}.", suffix=".tmp", dir=db_path.parent
+                )
+                tmp_path = Path(tmp_name)
+                try:
+                    os.close(tmp_fd)
+                    shutil.copyfile(source_path, tmp_path)
+                    SQLiteStorage._cleanup_wal_sidecars(db_path)
+                    os.replace(tmp_path, db_path)
+                    SQLiteStorage._cleanup_wal_sidecars(db_path)
+                except BaseException:
+                    try:
+                        tmp_path.unlink(missing_ok=True)
+                    except OSError:
+                        pass
+                    raise
+                _invalidate_db_caches(db_path, project=project)
+        return db_path
+
+    @staticmethod
+    def _close_and_invalidate_project_db(project: str, db_path: Path) -> None:
+        with _get_db_access_lock(db_path):
+            _close_persistent_connection(db_path)
+            _invalidate_db_caches(db_path, project=project)
 
     @staticmethod
     def _apply_schema_migrations(cursor: sqlite3.Cursor) -> None:
@@ -2814,16 +3079,25 @@ class SQLiteStorage:
         grouped_indices: dict[tuple[str, ...], list[int]] = {}
         for index, row in enumerate(rows):
             metrics = orjson.loads(row["metrics"])
-            key_order = tuple(metrics)
+            if scalar_only:
+                key_order = tuple(
+                    key
+                    for key, value in metrics.items()
+                    if type(value) is float
+                    or type(value) is int
+                    or (
+                        type(value) is dict
+                        and value.get("_type") == "trackio.histogram"
+                    )
+                )
+                if not key_order:
+                    continue
+            else:
+                key_order = tuple(metrics)
             signature = signature_by_key_order.get(key_order)
             if signature is None:
-                signature = SQLiteStorage._metric_row_signature(
-                    metrics, scalar_only=scalar_only
-                )
-                if not scalar_only:
-                    signature_by_key_order[key_order] = signature
-            if scalar_only and not signature:
-                continue
+                signature = tuple(sorted(key_order))
+                signature_by_key_order[key_order] = signature
             grouped_indices.setdefault(signature, []).append(index)
 
         groups = list(grouped_indices.values())
@@ -2881,11 +3155,320 @@ class SQLiteStorage:
             """,
             (run_identity[1],),
         )
-        rows = cursor.fetchall()
-        rows = SQLiteStorage._subsample_metric_rows(
-            rows, max_points, scalar_only=scalar_only
-        )
-        return SQLiteStorage._metric_rows_to_log_dicts(rows, scalar_only=scalar_only)
+        loads = orjson.loads
+        _float = float
+        _int = int
+        _dict = dict
+
+        if max_points is None or max_points < 1:
+            results: list[dict[str, Any]] = []
+            while batch := cursor.fetchmany(_METRIC_FETCH_BATCH_SIZE):
+                for timestamp, step, metrics_blob in batch:
+                    metrics = loads(metrics_blob)
+                    if scalar_only:
+                        all_scalar = True
+                        for value in metrics.values():
+                            tv = type(value)
+                            if tv is not _float and tv is not _int:
+                                all_scalar = False
+                                break
+                        if not all_scalar:
+                            metrics = {
+                                key: value
+                                for key, value in metrics.items()
+                                if type(value) is _float
+                                or type(value) is _int
+                                or (
+                                    type(value) is _dict
+                                    and value.get("_type") == "trackio.histogram"
+                                )
+                            }
+                    else:
+                        metrics = deserialize_values(metrics)
+                    metrics["timestamp"] = timestamp
+                    metrics["step"] = step
+                    results.append(metrics)
+            return results
+
+        group_by_key_order: dict[tuple[str, ...], _StreamingMetricGroup] = {}
+        grouped: dict[tuple[str, ...], _StreamingMetricGroup] = {}
+        initial_buffer: list[tuple[int, Any, Any, dict[str, Any], tuple[str, ...]]] = []
+        promoted = False
+        row_index = 0
+
+        def _get_or_create_group(key_order: tuple[str, ...]) -> _StreamingMetricGroup:
+            signature = tuple(sorted(key_order))
+            group = grouped.get(signature)
+            if group is None:
+                group = _StreamingMetricGroup(max_points)
+                grouped[signature] = group
+            group_by_key_order[key_order] = group
+            return group
+
+        while batch := cursor.fetchmany(_METRIC_FETCH_BATCH_SIZE):
+            for timestamp, step, metrics_blob in batch:
+                raw_metrics = loads(metrics_blob)
+
+                if scalar_only:
+                    all_scalar = True
+                    for value in raw_metrics.values():
+                        tv = type(value)
+                        if tv is not _float and tv is not _int:
+                            all_scalar = False
+                            break
+                    if all_scalar:
+                        key_order = tuple(raw_metrics)
+                        metrics_dict = raw_metrics
+                    else:
+                        scalar_keys_list = [
+                            key
+                            for key, value in raw_metrics.items()
+                            if type(value) is _float
+                            or type(value) is _int
+                            or (
+                                type(value) is _dict
+                                and value.get("_type") == "trackio.histogram"
+                            )
+                        ]
+                        key_order = tuple(scalar_keys_list)
+                        metrics_dict = {
+                            key: raw_metrics[key] for key in scalar_keys_list
+                        }
+                else:
+                    key_order = tuple(raw_metrics)
+                    metrics_dict = raw_metrics
+
+                if not promoted:
+                    initial_buffer.append(
+                        (row_index, timestamp, step, metrics_dict, key_order)
+                    )
+                    row_index += 1
+                    if row_index > max_points:
+                        promoted = True
+                        for (
+                            buf_idx,
+                            buf_ts,
+                            buf_step,
+                            buf_metrics,
+                            buf_keys,
+                        ) in initial_buffer:
+                            if scalar_only and not buf_keys:
+                                continue
+                            group = group_by_key_order.get(buf_keys)
+                            if group is None:
+                                group = _get_or_create_group(buf_keys)
+                            group.add(buf_idx, buf_ts, buf_step, buf_metrics)
+                        initial_buffer.clear()
+                    continue
+
+                if scalar_only and not key_order:
+                    row_index += 1
+                    continue
+
+                group = group_by_key_order.get(key_order)
+                if group is None:
+                    group = _get_or_create_group(key_order)
+                group.add(row_index, timestamp, step, metrics_dict)
+                row_index += 1
+
+        if not promoted:
+            final_logs: list[dict[str, Any]] = []
+            if scalar_only:
+                for _, timestamp, step, metrics_dict, _ in initial_buffer:
+                    metrics_dict["timestamp"] = timestamp
+                    metrics_dict["step"] = step
+                    final_logs.append(metrics_dict)
+            else:
+                for _, timestamp, step, metrics_dict, _ in initial_buffer:
+                    metrics = deserialize_values(metrics_dict)
+                    metrics["timestamp"] = timestamp
+                    metrics["step"] = step
+                    final_logs.append(metrics)
+            return final_logs
+
+        groups = list(grouped.values())
+        total_rows = sum(group.count for group in groups)
+        if total_rows <= max_points:
+            selected_items = [
+                item for group in groups for item in group.select(group.count)
+            ]
+        else:
+            budgets = SQLiteStorage._allocate_metric_group_budgets(
+                [group.count for group in groups], max_points
+            )
+            selected_items = [
+                item
+                for group, budget in zip(groups, budgets, strict=True)
+                for item in group.select(budget)
+            ]
+
+        selected_items.sort(key=lambda item: item[0])
+        final_logs = []
+        if scalar_only:
+            for _, timestamp, step, metrics_dict in selected_items:
+                metrics_dict["timestamp"] = timestamp
+                metrics_dict["step"] = step
+                final_logs.append(metrics_dict)
+        else:
+            for _, timestamp, step, metrics_dict in selected_items:
+                metrics = deserialize_values(metrics_dict)
+                metrics["timestamp"] = timestamp
+                metrics["step"] = step
+                final_logs.append(metrics)
+        return final_logs
+
+    @staticmethod
+    def _get_logs_for_runs(
+        db_path: Path,
+        run_specs: Sequence[tuple[str | None, str | None]],
+        max_points: int | None,
+        *,
+        scalar_only: bool = False,
+    ) -> list[list[dict[str, Any]]]:
+        cache_enabled = _logs_read_cache_enabled()
+        db_key = str(db_path)
+        epoch_before = _get_db_instance_epoch(db_key)
+        file_id_before = _db_file_identity(db_path)
+
+        results: list[list[dict[str, Any]]] = [[] for _ in run_specs]
+        try:
+            with SQLiteStorage._get_connection(
+                db_path, configure_pragmas=False, row_factory=None
+            ) as conn:
+                if not on_spaces():
+                    conn.execute("PRAGMA cache_size = -20000")
+                with _read_snapshot(conn):
+                    cursor = conn.cursor()
+                    metrics_cols = SQLiteStorage._table_columns(conn, "metrics")
+                    if not metrics_cols:
+                        return results
+                    supports_run_ids = "run_id" in metrics_cols
+                    has_rev_schema = (
+                        cache_enabled
+                        and supports_run_ids
+                        and SQLiteStorage._has_run_revisions_schema(conn)
+                    )
+
+                    resolved_identities: list[tuple[str, str] | None] = []
+                    name_resolution_cache: dict[str, str | None] = {}
+                    for run, run_id in run_specs:
+                        if supports_run_ids:
+                            if run_id is not None:
+                                resolved_identities.append(("run_id", run_id))
+                            elif run is not None:
+                                if run not in name_resolution_cache:
+                                    cursor.execute(
+                                        """
+                                        SELECT run_id
+                                        FROM metrics
+                                        WHERE run_name = ?
+                                        GROUP BY run_id
+                                        ORDER BY MIN(timestamp) DESC
+                                        LIMIT 1
+                                        """,
+                                        (run,),
+                                    )
+                                    row = cursor.fetchone()
+                                    name_resolution_cache[run] = (
+                                        row[0] if row is not None else None
+                                    )
+                                resolved_id = name_resolution_cache[run]
+                                resolved_identities.append(
+                                    ("run_id", resolved_id)
+                                    if resolved_id is not None
+                                    else None
+                                )
+                            else:
+                                resolved_identities.append(None)
+                        else:
+                            resolved = run if run is not None else run_id
+                            resolved_identities.append(
+                                ("run_name", resolved) if resolved is not None else None
+                            )
+
+                    revs: dict[str, int] = {}
+                    can_use_cache = (
+                        has_rev_schema
+                        and file_id_before is not None
+                        and file_id_before == _db_file_identity(db_path)
+                        and epoch_before == _get_db_instance_epoch(db_key)
+                    )
+                    if can_use_cache:
+                        unique_run_ids = list(
+                            dict.fromkeys(
+                                identity[1]
+                                for identity in resolved_identities
+                                if identity is not None and identity[0] == "run_id"
+                            )
+                        )
+                        for start in range(0, len(unique_run_ids), _SQL_IN_CHUNK):
+                            chunk = unique_run_ids[start : start + _SQL_IN_CHUNK]
+                            placeholders = ",".join("?" for _ in chunk)
+                            for row in cursor.execute(
+                                f"SELECT run_id, rev FROM {_RUN_REVISIONS_TABLE} "
+                                f"WHERE run_id IN ({placeholders})",
+                                chunk,
+                            ):
+                                revs[row[0]] = row[1]
+
+                    fetched_in_batch: dict[tuple[str, str], list[dict[str, Any]]] = {}
+                    for index, identity in enumerate(resolved_identities):
+                        if identity is None:
+                            results[index] = []
+                            continue
+
+                        if can_use_cache and identity[0] == "run_id":
+                            assert file_id_before is not None
+                            rev = revs.get(identity[1], 0)
+                            token: _LOGS_READ_CACHE_TOKEN = (
+                                epoch_before,
+                                file_id_before,
+                                rev,
+                            )
+                            cache_key = _logs_read_cache_key(
+                                db_path,
+                                identity[1],
+                                max_points,
+                                scalar_only=scalar_only,
+                            )
+                            cached = _logs_read_cache_get(cache_key, token)
+                            if cached is not None:
+                                results[index] = cached
+                                continue
+                            if identity in fetched_in_batch:
+                                results[index] = [
+                                    {**d} for d in fetched_in_batch[identity]
+                                ]
+                                continue
+                            logs = SQLiteStorage._fetch_metric_logs_with_cursor(
+                                cursor,
+                                identity,
+                                max_points,
+                                scalar_only=scalar_only,
+                            )
+                            fetched_in_batch[identity] = logs
+                            _logs_read_cache_put(db_path, cache_key, token, logs)
+                            results[index] = [{**d} for d in logs]
+                        else:
+                            if identity in fetched_in_batch:
+                                results[index] = [
+                                    {**d} for d in fetched_in_batch[identity]
+                                ]
+                                continue
+                            logs = SQLiteStorage._fetch_metric_logs_with_cursor(
+                                cursor,
+                                identity,
+                                max_points,
+                                scalar_only=scalar_only,
+                            )
+                            fetched_in_batch[identity] = logs
+                            results[index] = [{**d} for d in logs]
+        except sqlite3.OperationalError as e:
+            if "no such table: metrics" in str(e):
+                return [[] for _ in run_specs]
+            raise
+
+        return results
 
     @staticmethod
     def get_logs(
@@ -2900,32 +3483,12 @@ class SQLiteStorage:
         if not db_path.exists():
             return []
 
-        cache_key = _logs_read_cache_key(
-            project, run, run_id, max_points, scalar_only=scalar_only
-        )
-        cached = _logs_read_cache_get(db_path, cache_key)
-        if cached is not None:
-            return cached
-
-        try:
-            with SQLiteStorage._get_connection(db_path) as conn:
-                cursor = conn.cursor()
-                run_identity = SQLiteStorage._resolve_run_identity(
-                    conn, run_name=run, run_id=run_id
-                )
-                if run_identity is None:
-                    logs: list[dict[str, Any]] = []
-                else:
-                    logs = SQLiteStorage._fetch_metric_logs_with_cursor(
-                        cursor, run_identity, max_points, scalar_only=scalar_only
-                    )
-                _logs_read_cache_put(db_path, cache_key, logs)
-        except sqlite3.OperationalError as e:
-            if "no such table: metrics" in str(e):
-                return []
-            raise
-
-        return [{**d} for d in logs]
+        return SQLiteStorage._get_logs_for_runs(
+            db_path,
+            [(run, run_id)],
+            max_points,
+            scalar_only=scalar_only,
+        )[0]
 
     @staticmethod
     def get_logs_batch(
@@ -2947,56 +3510,21 @@ class SQLiteStorage:
                 for r in runs
             ]
 
-        out: list[dict[str, Any]] = []
-        try:
-            with SQLiteStorage._get_connection(db_path) as conn:
-                cursor = conn.cursor()
-                for r in runs:
-                    run = r.get("run")
-                    run_id = r.get("run_id")
-                    cache_key = _logs_read_cache_key(
-                        project, run, run_id, max_points, scalar_only=scalar_only
-                    )
-                    cached = _logs_read_cache_get(db_path, cache_key)
-                    if cached is not None:
-                        out.append(
-                            {
-                                "run": run,
-                                "run_id": run_id,
-                                "logs": cached,
-                            }
-                        )
-                        continue
-                    run_identity = SQLiteStorage._resolve_run_identity(
-                        conn, run_name=run, run_id=run_id
-                    )
-                    if run_identity is None:
-                        logs = []
-                    else:
-                        logs = SQLiteStorage._fetch_metric_logs_with_cursor(
-                            cursor, run_identity, max_points, scalar_only=scalar_only
-                        )
-                    _logs_read_cache_put(db_path, cache_key, logs)
-                    out.append(
-                        {
-                            "run": run,
-                            "run_id": run_id,
-                            "logs": [{**d} for d in logs],
-                        }
-                    )
-        except sqlite3.OperationalError as e:
-            if "no such table: metrics" in str(e):
-                return [
-                    {
-                        "run": r.get("run"),
-                        "run_id": r.get("run_id"),
-                        "logs": [],
-                    }
-                    for r in runs
-                ]
-            raise
-
-        return out
+        run_specs = [(r.get("run"), r.get("run_id")) for r in runs]
+        logs_list = SQLiteStorage._get_logs_for_runs(
+            db_path,
+            run_specs,
+            max_points,
+            scalar_only=scalar_only,
+        )
+        return [
+            {
+                "run": r.get("run"),
+                "run_id": r.get("run_id"),
+                "logs": logs,
+            }
+            for r, logs in zip(runs, logs_list, strict=True)
+        ]
 
     @staticmethod
     def _is_trace_payload(value: Any) -> bool:

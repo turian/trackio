@@ -1080,6 +1080,7 @@ def delete_project(project: str, force: bool = False) -> bool:
             return False
 
     try:
+        SQLiteStorage._close_and_invalidate_project_db(project, db_path)
         db_path.unlink()
 
         for suffix in ("-wal", "-shm"):
