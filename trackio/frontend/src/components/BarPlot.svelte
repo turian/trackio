@@ -7,6 +7,7 @@
     createVegaViewManager,
     observeNearViewport,
   } from "../lib/chartLifecycle.js";
+  import { createRunColorTooltipHandler } from "../lib/tooltip.js";
 
   let {
     data = [],
@@ -169,6 +170,11 @@
     if (barData.length === 0) return;
 
     const spec = buildSpec(barData);
+    const tooltip = createRunColorTooltipHandler({
+      getRunLabel: () => "Run",
+      getColorField: () => "key",
+      getColorMap: () => colorMap,
+    });
 
     try {
       const result = await viewManager.replace(
@@ -176,6 +182,7 @@
           embed(target, spec, {
             actions: false,
             renderer: "canvas",
+            tooltip,
           }),
         target,
       );
