@@ -18,6 +18,7 @@
       <img src={logoSrc} alt="" class="logo-img logo-img--gray" />
     </div>
   </div>
+  <div class="loading-spinner" aria-hidden="true"></div>
   <span class="sr-only">Loading</span>
 </div>
 
@@ -86,9 +87,30 @@
     }
   }
 
+  .loading-spinner {
+    display: none;
+    width: 28px;
+    height: 28px;
+    border: 2.5px solid var(--border-color-primary, #e5e7eb);
+    border-top-color: var(--body-text-color-subdued, #6b7280);
+    border-radius: 50%;
+    animation: trackio-spinner-rotate 0.8s linear infinite;
+  }
+
+  @keyframes trackio-spinner-rotate {
+    to {
+      transform: rotate(360deg);
+    }
+  }
+
   @media (prefers-reduced-motion: reduce) {
     .logo-overlay {
       display: none;
+    }
+
+    .loading-spinner {
+      animation: none;
+      border-style: dashed;
     }
   }
 

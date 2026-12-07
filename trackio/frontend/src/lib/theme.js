@@ -8,6 +8,8 @@ export const DEFAULT_DISPLAY_SETTINGS = Object.freeze({
   minimalBorders: false,
   compactDensity: false,
   neutralPalette: false,
+  hideLogo: false,
+  monotoneLoading: false,
 });
 
 export const DISPLAY_SETTING_OPTIONS = Object.freeze([
@@ -29,7 +31,20 @@ export const DISPLAY_SETTING_OPTIONS = Object.freeze([
   {
     key: "neutralPalette",
     label: "Neutral palette",
-    description: "Replace orange accents with a high-contrast neutral slate palette.",
+    description:
+      "Replace orange accents and logo colors with a high-contrast neutral slate palette.",
+  },
+  {
+    key: "hideLogo",
+    label: "Hide logo",
+    description:
+      "Hide the Trackio logo in the sidebar and header, using a minimal monotone loading spinner.",
+  },
+  {
+    key: "monotoneLoading",
+    label: "Monotone loading indicator",
+    description:
+      "Render the loading screen graphic in monotone grayscale (also applied with Neutral palette).",
   },
 ]);
 

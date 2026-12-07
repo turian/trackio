@@ -89,3 +89,47 @@ html[data-display-compact-density="true"] .settings-section {
 html[data-display-compact-density="true"] .command-row {
   padding: 6px 10px;
 }
+
+/* Neutral palette: desaturate branded logos */
+html[data-display-neutral-palette="true"] .logo-section .logo,
+html[data-display-neutral-palette="true"] .app-header img {
+  filter: grayscale(1);
+}
+
+/* Monotone loading indicator (standalone or implied by Neutral palette) */
+html[data-display-monotone-loading="true"] .trackio-loading .logo-base .logo-img,
+html[data-display-neutral-palette="true"] .trackio-loading .logo-base .logo-img {
+  filter: grayscale(1);
+  opacity: 0.25;
+}
+
+html[data-display-monotone-loading="true"] .trackio-loading .logo-overlay .logo-img,
+html[data-display-neutral-palette="true"] .trackio-loading .logo-overlay .logo-img {
+  filter: grayscale(1);
+  opacity: 0.85;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  html[data-display-monotone-loading="true"] .trackio-loading .logo-base .logo-img,
+  html[data-display-neutral-palette="true"] .trackio-loading .logo-base .logo-img {
+    opacity: 1;
+  }
+}
+
+/* Hide logo */
+html[data-display-hide-logo="true"] .logo-section,
+html[data-display-hide-logo="true"] .app-header img {
+  display: none;
+}
+
+html[data-display-hide-logo="true"] .shell-header {
+  padding-top: 18px;
+}
+
+html[data-display-hide-logo="true"] .trackio-loading .logo-stack {
+  display: none;
+}
+
+html[data-display-hide-logo="true"] .trackio-loading .loading-spinner {
+  display: block;
+}

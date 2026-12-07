@@ -72,13 +72,13 @@ async function toggleSwitch(input) {
 }
 
 describe("Settings display toggles", () => {
-  it("keeps all four toggles off by default with zero DOM overrides or external links", async () => {
+  it("keeps all six toggles off by default with zero DOM overrides or external links", async () => {
     initTheme();
     component = mount(Settings, { target });
     await tick();
 
     const switches = [...target.querySelectorAll('input[role="switch"]')];
-    expect(switches).toHaveLength(4);
+    expect(switches).toHaveLength(6);
     expect(switches.every((el) => !el.checked)).toBe(true);
     for (const sw of switches) {
       const descId = sw.getAttribute("aria-describedby");
@@ -107,6 +107,8 @@ describe("Settings display toggles", () => {
     const borders = switchByLabel("Minimal borders (flat cards)");
     const density = switchByLabel("Compact density");
     const neutral = switchByLabel("Neutral palette");
+    const hideLogo = switchByLabel("Hide logo");
+    const monotoneLoading = switchByLabel("Monotone loading indicator");
 
     await toggleSwitch(condensed);
     expect(document.documentElement.dataset.displayCondensedFont).toBe("true");
@@ -118,13 +120,19 @@ describe("Settings display toggles", () => {
     expect(document.documentElement.dataset.displayMinimalBorders).toBeUndefined();
     expect(document.documentElement.dataset.displayCompactDensity).toBeUndefined();
     expect(document.documentElement.dataset.displayNeutralPalette).toBeUndefined();
+    expect(document.documentElement.dataset.displayHideLogo).toBeUndefined();
+    expect(document.documentElement.dataset.displayMonotoneLoading).toBeUndefined();
 
     await toggleSwitch(borders);
     await toggleSwitch(density);
     await toggleSwitch(neutral);
+    await toggleSwitch(hideLogo);
+    await toggleSwitch(monotoneLoading);
     expect(document.documentElement.dataset.displayMinimalBorders).toBe("true");
     expect(document.documentElement.dataset.displayCompactDensity).toBe("true");
     expect(document.documentElement.dataset.displayNeutralPalette).toBe("true");
+    expect(document.documentElement.dataset.displayHideLogo).toBe("true");
+    expect(document.documentElement.dataset.displayMonotoneLoading).toBe("true");
     expect(document.documentElement.style.getPropertyValue("--color-accent")).toBe(
       "#334155",
     );
@@ -135,13 +143,17 @@ describe("Settings display toggles", () => {
       minimalBorders: true,
       compactDensity: true,
       neutralPalette: true,
+      hideLogo: true,
+      monotoneLoading: true,
     });
     applyDisplaySettings(DEFAULT_DISPLAY_SETTINGS);
     initTheme();
     expect(document.documentElement.dataset.displayCondensedFont).toBe("true");
     expect(document.documentElement.dataset.displayNeutralPalette).toBe("true");
+    expect(document.documentElement.dataset.displayHideLogo).toBe("true");
+    expect(document.documentElement.dataset.displayMonotoneLoading).toBe("true");
 
-    // Reset defaults button restores all four toggles to false and becomes disabled.
+    // Reset defaults button restores all six toggles to false and becomes disabled.
     const resetBtn = target.querySelector(".reset-display-btn");
     expect(resetBtn).not.toBeNull();
     expect(resetBtn.disabled).toBe(false);
@@ -154,6 +166,8 @@ describe("Settings display toggles", () => {
     expect(document.documentElement.dataset.displayMinimalBorders).toBeUndefined();
     expect(document.documentElement.dataset.displayCompactDensity).toBeUndefined();
     expect(document.documentElement.dataset.displayNeutralPalette).toBeUndefined();
+    expect(document.documentElement.dataset.displayHideLogo).toBeUndefined();
+    expect(document.documentElement.dataset.displayMonotoneLoading).toBeUndefined();
     expect(document.documentElement.style.getPropertyValue("--font")).toBe("");
     expect(document.documentElement.style.getPropertyValue("--color-accent")).toBe("");
   });
@@ -225,6 +239,8 @@ describe("Settings display toggles", () => {
         minimalBorders: true,
         compactDensity: true,
         neutralPalette: false,
+        hideLogo: false,
+        monotoneLoading: false,
       });
       // Subsequent toggle preserves the in-memory minimalBorders state despite failed setItem.
       const next = updateDisplaySetting("neutralPalette", true);

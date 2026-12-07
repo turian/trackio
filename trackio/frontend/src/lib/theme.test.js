@@ -22,12 +22,14 @@ function collectSvelteFiles(dir) {
 }
 
 describe("display settings normalization", () => {
-  test("defaults all four display toggles to false", () => {
+  test("defaults all six display toggles to false", () => {
     expect(DEFAULT_DISPLAY_SETTINGS).toEqual({
       condensedFont: false,
       minimalBorders: false,
       compactDensity: false,
       neutralPalette: false,
+      hideLogo: false,
+      monotoneLoading: false,
     });
     expect(normalizeDisplaySettings(null)).toEqual(DEFAULT_DISPLAY_SETTINGS);
     expect(normalizeDisplaySettings(undefined)).toEqual(DEFAULT_DISPLAY_SETTINGS);
@@ -41,6 +43,8 @@ describe("display settings normalization", () => {
         minimalBorders: 0,
         compactDensity: 1,
         neutralPalette: false,
+        hideLogo: "yes",
+        monotoneLoading: 1,
         extra: true,
       }),
     ).toEqual({
@@ -48,6 +52,8 @@ describe("display settings normalization", () => {
       minimalBorders: false,
       compactDensity: true,
       neutralPalette: false,
+      hideLogo: true,
+      monotoneLoading: true,
     });
   });
 
