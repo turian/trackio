@@ -1518,41 +1518,55 @@ class SQLiteStorage:
             name not in structural_set and name != json_col for name in schema_names
         ):
             return False
-        # Flattened exports place expanded payload keys after all structural columns,
-        # whereas SQLite table order puts `metrics`/`config` before trailing columns
-        # (`log_id`/`space_id` or `created_at`).
-        json_col_idx = schema_names.index(json_col)
-        trailing_structural_cols = set(columns[columns.index(json_col) + 1 :])
-        if any(
-            idx < json_col_idx and name in trailing_structural_cols
-            for idx, name in enumerate(schema_names)
-        ):
-            return False
+
         col_type = schema.field(json_col).type
         if pa.types.is_dictionary(col_type):
             col_type = col_type.value_type
-        if (
+
+        is_arrow_json = (
             isinstance(col_type, pa.BaseExtensionType)
             and col_type.extension_name == "arrow.json"
-        ):
+        )
+        if is_arrow_json:
             col_type = col_type.storage_type
+
         if pa.types.is_null(col_type):
             return True
-        is_string_or_binary = (
-            pa.types.is_string(col_type)
-            or pa.types.is_large_string(col_type)
-            or getattr(pa.types, "is_string_view", lambda _: False)(col_type)
-            or pa.types.is_binary(col_type)
+
+        json_col_idx = schema_names.index(json_col)
+        trailing_structural_cols = set(columns[columns.index(json_col) + 1 :])
+        # Flattened exports place expanded payload keys after all structural columns,
+        # whereas SQLite table order puts `metrics`/`config` before trailing columns
+        # (`log_id`/`space_id` or `created_at`).
+        has_flattened_order = any(
+            idx < json_col_idx and name in trailing_structural_cols
+            for idx, name in enumerate(schema_names)
+        )
+
+        if pa.types.is_struct(col_type):
+            return not has_flattened_order
+
+        is_binary = (
+            pa.types.is_binary(col_type)
             or pa.types.is_large_binary(col_type)
             or pa.types.is_fixed_size_binary(col_type)
             or getattr(pa.types, "is_binary_view", lambda _: False)(col_type)
         )
-        if not is_string_or_binary:
+        is_string = (
+            pa.types.is_string(col_type)
+            or pa.types.is_large_string(col_type)
+            or getattr(pa.types, "is_string_view", lambda _: False)(col_type)
+        )
+        if not (is_binary or is_string):
             return False
-        # A single user metric named `metrics` (or config key named `config`) with
-        # string/bytes values also has no sibling payload columns. Only treat the
-        # column as a legacy unflattened JSON blob when every non-null value
-        # decodes to a JSON object.
+
+        # For plain strings, flattened writer column order distinguishes a user
+        # string metric/config named `metrics`/`config` even when it looks like JSON.
+        # Binary and `arrow.json` columns cannot originate from flattened JSON strings,
+        # so validate their JSON-object payloads regardless of column order.
+        if not is_binary and not is_arrow_json and has_flattened_order:
+            return False
+
         for batch in parquet_file.iter_batches(
             batch_size=batch_size, columns=[json_col]
         ):

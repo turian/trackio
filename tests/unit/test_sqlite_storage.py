@@ -1652,7 +1652,7 @@ def test_import_parquet_json_table_multi_batch_and_rollback(temp_dir):
 
 
 def test_import_from_parquet_preserves_uncheckpointed_wal_row_on_invalid_parquet(
-    temp_dir,
+    temp_dir, monkeypatch
 ):
     import pyarrow as pa
     import pyarrow.parquet as pq
@@ -1807,11 +1807,41 @@ def test_import_from_parquet_preserves_uncheckpointed_wal_row_on_invalid_parquet
         orphan_parquet_path,
     )
 
+    lock_depth = 0
+    cleanup_calls: list[tuple[Path, int]] = []
+    orig_get_process_lock = SQLiteStorage._get_process_lock
+    orig_cleanup = SQLiteStorage._cleanup_wal_sidecars
+
+    @contextmanager
+    def _tracked_lock(proj: str):
+        nonlocal lock_depth
+        with orig_get_process_lock(proj):
+            lock_depth += 1
+            try:
+                yield
+            finally:
+                lock_depth -= 1
+
+    def _tracked_cleanup(path: Path) -> None:
+        cleanup_calls.append((path, lock_depth))
+        orig_cleanup(path)
+
+    monkeypatch.setattr(SQLiteStorage, "_get_process_lock", staticmethod(_tracked_lock))
+    monkeypatch.setattr(
+        SQLiteStorage, "_cleanup_wal_sidecars", staticmethod(_tracked_cleanup)
+    )
+
     SQLiteStorage.import_from_parquet()
 
+    assert cleanup_calls == [(orphan_db_path, 1)]
     orphan_logs = SQLiteStorage.get_logs(orphan_project, run="orphan_run")
     assert len(orphan_logs) == 1
     assert orphan_logs[0]["loss"] == 0.42
+
+    # Once the .db file exists, init_db must skip WAL sidecar cleanup.
+    cleanup_calls.clear()
+    SQLiteStorage.init_db(orphan_project)
+    assert cleanup_calls == []
 
 
 def test_import_from_parquet_handles_user_metrics_and_config_column_collisions(
@@ -2011,11 +2041,73 @@ def test_import_from_parquet_handles_user_metrics_and_config_column_collisions(
                 "timestamp": pa.array(["2026-01-01T00:00:00+00:00"], type=pa.string()),
                 "run_name": pa.array(["run_1"], type=pa.string()),
                 "step": pa.array([0], type=pa.int64()),
+                "log_id": pa.array([None], type=pa.string()),
+                "space_id": pa.array([None], type=pa.string()),
                 "metrics": pa.array(['{"loss":7}'], type=pa.json_()),
             }
         ),
         Path(temp_dir) / f"{legacy_arrow_json_project}.parquet",
     )
+    legacy_reordered_bin_project = "proj_legacy_reordered_binary"
+    pq.write_table(
+        pa.table(
+            {
+                "id": pa.array([1], type=pa.int64()),
+                "run_id": pa.array(["rid_1"], type=pa.string()),
+                "timestamp": pa.array(["2026-01-01T00:00:00+00:00"], type=pa.string()),
+                "run_name": pa.array(["run_1"], type=pa.string()),
+                "step": pa.array([0], type=pa.int64()),
+                "log_id": pa.array([None], type=pa.string()),
+                "space_id": pa.array([None], type=pa.string()),
+                "metrics": pa.array([b'{"loss": 1}'], type=pa.binary()),
+            }
+        ),
+        Path(temp_dir) / f"{legacy_reordered_bin_project}.parquet",
+    )
+    legacy_struct_project = "proj_legacy_struct"
+    pq.write_table(
+        pa.table(
+            {
+                "id": pa.array([1], type=pa.int64()),
+                "run_id": pa.array(["rid_1"], type=pa.string()),
+                "timestamp": pa.array(["2026-01-01T00:00:00+00:00"], type=pa.string()),
+                "run_name": pa.array(["run_1"], type=pa.string()),
+                "step": pa.array([0], type=pa.int64()),
+                "metrics": pa.array(
+                    [{"loss": 0.5}], type=pa.struct([("loss", pa.float64())])
+                ),
+                "log_id": pa.array([None], type=pa.string()),
+                "space_id": pa.array([None], type=pa.string()),
+            }
+        ),
+        Path(temp_dir) / f"{legacy_struct_project}.parquet",
+    )
+    pq.write_table(
+        pa.table(
+            {
+                "id": pa.array([1], type=pa.int64()),
+                "run_id": pa.array(["rid_1"], type=pa.string()),
+                "run_name": pa.array(["run_1"], type=pa.string()),
+                "config": pa.array(
+                    [{"lr": 0.01}], type=pa.struct([("lr", pa.float64())])
+                ),
+                "created_at": pa.array(["2026-01-01T00:00:00+00:00"], type=pa.string()),
+            }
+        ),
+        Path(temp_dir) / f"{legacy_struct_project}_configs.parquet",
+    )
+    # Flattened writer order with a lone struct metric/config keeps the user key.
+    flattened_struct_project = "proj_flattened_user_struct"
+    SQLiteStorage.bulk_log(
+        flattened_struct_project,
+        "run_1",
+        [{"metrics": {"loss": 0.5}}],
+        steps=[0],
+        config={"config": {"lr": 0.01}},
+        run_id="rid_1",
+    )
+    SQLiteStorage.export_to_parquet()
+    os.unlink(SQLiteStorage.get_project_db_path(flattened_struct_project))
 
     SQLiteStorage.import_from_parquet()
 
@@ -2028,3 +2120,15 @@ def test_import_from_parquet_handles_user_metrics_and_config_column_collisions(
     assert (
         SQLiteStorage.get_logs(legacy_arrow_json_project, run="run_1")[0]["loss"] == 7
     )
+    assert (
+        SQLiteStorage.get_logs(legacy_reordered_bin_project, run="run_1")[0]["loss"]
+        == 1
+    )
+    assert SQLiteStorage.get_logs(legacy_struct_project, run="run_1")[0]["loss"] == 0.5
+    assert SQLiteStorage.get_run_config(legacy_struct_project, "run_1") == {"lr": 0.01}
+    assert SQLiteStorage.get_logs(flattened_struct_project, run="run_1")[0][
+        "metrics"
+    ] == {"loss": 0.5}
+    assert SQLiteStorage.get_run_config(flattened_struct_project, "run_1") == {
+        "config": {"lr": 0.01}
+    }
