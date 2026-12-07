@@ -84,8 +84,15 @@
       : histogramMetrics,
   );
 
-  function getPlotResult(metric, useLogY = logScaleY) {
-    return computeMetricPlotData(masterData, xColumn, metric, xLim, useLogY);
+  function getPlotResult(metric, useLogX = logScaleX, useLogY = logScaleY) {
+    return computeMetricPlotData(
+      masterData,
+      xColumn,
+      metric,
+      xLim,
+      useLogX,
+      useLogY,
+    );
   }
 
   let autoLayout = $derived(isAutoPanels(panelsPerRow));
@@ -489,7 +496,11 @@
           <div class="plot-grid" class:auto={autoLayout} style="--cols: {directCols}">
             {#each orderedDirect as metric, i}
               {@const useBar = singlePointMetrics.has(metric)}
-              {@const plotResult = getPlotResult(metric, logScaleY && !useBar)}
+              {@const plotResult = getPlotResult(
+                metric,
+                logScaleX && !useBar,
+                logScaleY && !useBar,
+              )}
               {@const plotData = plotResult.data}
               {@const yExtent = plotResult.yExtent}
               {@const directTitle = showHeaders ? metric.split("/").slice(1).join("/") || metric : metric}
@@ -517,6 +528,7 @@
                     colorDisplayField="run"
                     {colorMap}
                     {xLim}
+                    {logScaleX}
                     {yExtent}
                     {logScaleY}
                     onSelect={handlePlotSelect}
@@ -545,7 +557,11 @@
               <div class="plot-grid" class:auto={autoLayout} style="--cols: {subCols}">
                 {#each orderedSub as metric, i}
                   {@const useBar = singlePointMetrics.has(metric)}
-                  {@const plotResult = getPlotResult(metric, logScaleY && !useBar)}
+                  {@const plotResult = getPlotResult(
+                    metric,
+                    logScaleX && !useBar,
+                    logScaleY && !useBar,
+                  )}
                   {@const plotData = plotResult.data}
                   {@const yExtent = plotResult.yExtent}
                   {@const subTitle = showHeaders ? metric.split("/").slice(2).join("/") || metric : metric}
@@ -573,6 +589,7 @@
                         colorDisplayField="run"
                         {colorMap}
                         {xLim}
+                        {logScaleX}
                         {yExtent}
                         {logScaleY}
                         onSelect={handlePlotSelect}

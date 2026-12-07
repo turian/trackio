@@ -8,7 +8,7 @@
     createVegaViewManager,
     observeNearViewport,
   } from "../lib/chartLifecycle.js";
-  import { escapeVegaField, prepareYScale } from "../lib/vega.js";
+  import { escapeVegaField, preparePlotScales } from "../lib/vega.js";
 
   let {
     data = [],
@@ -23,6 +23,7 @@
     colorMap = {},
     title = "",
     xLim = null,
+    logScaleX = false,
     yExtent = undefined,
     logScaleY = false,
     onSelect = null,
@@ -46,11 +47,16 @@
   let resolvedDashLabel = $derived(dashLabel || dashField);
   let resolvedYLabel = $derived(yLabel || (y.includes("/") ? y.split("/").pop() : y));
 
+  let preparedScales = $derived(
+    preparePlotScales(data, x, y, xLim, yExtent, logScaleX, logScaleY),
+  );
+  let plotData = $derived(preparedScales.data);
+
   let legendEntries = $derived.by(() => {
-    if (!colorField || !data || data.length === 0) return [];
+    if (!colorField || !plotData || plotData.length === 0) return [];
     const seen = new Set();
     const entries = [];
-    for (const d of data) {
+    for (const d of plotData) {
       const key = d[colorField];
       if (key && !seen.has(key)) {
         seen.add(key);
@@ -64,7 +70,7 @@
     return entries;
   });
 
-  let colorSpecKey = $derived(buildColorSpecKey(data, colorField, colorMap));
+  let colorSpecKey = $derived(buildColorSpecKey(plotData, colorField, colorMap));
 
   const LEGEND_COLLAPSED_COUNT = 6;
   let legendExpanded = $state(false);
@@ -77,7 +83,7 @@
   );
 
   let dashLegendEntries = $derived.by(() => {
-    if (!dashField || !data || data.length === 0) return [];
+    if (!dashField || !plotData || plotData.length === 0) return [];
     const seen = new Set();
     const entries = [];
     const patterns = [
@@ -92,7 +98,7 @@
       [4, 2, 1, 2],
       [2, 1],
     ];
-    for (const d of data) {
+    for (const d of plotData) {
       const name = d[dashField];
       if (name && !seen.has(name)) {
         seen.add(name);
@@ -106,7 +112,7 @@
   });
 
   let dashSpecKey = $derived.by(() => {
-    if (!dashField || !data || data.length === 0) return "";
+    if (!dashField || !plotData || plotData.length === 0) return "";
     const parts = dashLegendEntries.map(
       (entry) => `${entry.name}:${entry.pattern.join(",")}`,
     );
@@ -130,20 +136,30 @@
     return { originalData, smoothedData, hasSmoothed: smoothedData.length > 0 };
   }
 
-  function computeXDomain(originalData) {
-    const xVals = originalData.map((d) => d[x]).filter((v) => v != null);
-    if (xLim) return [xLim[0], xLim[1]];
-    if (xVals.length > 0) return [Math.min(...xVals), Math.max(...xVals)];
-    return undefined;
+  function extractSingletonRows(rows) {
+    const hasColor =
+      colorField && rows.length > 0 && Object.hasOwn(rows[0], colorField);
+    const hasDash =
+      dashField && rows.length > 0 && Object.hasOwn(rows[0], dashField);
+    const counts = new Map();
+    for (const d of rows) {
+      const key = `${hasColor ? (d[colorField] ?? "") : ""}\0${hasDash ? (d[dashField] ?? "") : ""}`;
+      counts.set(key, (counts.get(key) || 0) + 1);
+    }
+    return rows.filter((d) => {
+      const key = `${hasColor ? (d[colorField] ?? "") : ""}\0${hasDash ? (d[dashField] ?? "") : ""}`;
+      return counts.get(key) === 1;
+    });
   }
 
-  function buildSpec(preparedY = prepareYScale(data, y, yExtent, logScaleY)) {
+  function buildSpec(currentScales = preparedScales) {
+    const plotRows = currentScales.data;
     const hasColor =
-      colorField && data.length > 0 && Object.hasOwn(data[0], colorField);
+      colorField && plotRows.length > 0 && Object.hasOwn(plotRows[0], colorField);
     const hasDash =
-      dashField && data.length > 0 && Object.hasOwn(data[0], dashField);
+      dashField && plotRows.length > 0 && Object.hasOwn(plotRows[0], dashField);
     const allRuns = hasColor
-      ? [...new Set(data.map((d) => d[colorField]))]
+      ? [...new Set(plotRows.map((d) => d[colorField]))]
       : [];
     const uniqueRuns = [...new Set(allRuns)];
     const colorDomain = uniqueRuns;
@@ -151,10 +167,11 @@
       (r) => colorMap[r] || "#999",
     );
 
-    const plotRows = preparedY.data;
     const { originalData, smoothedData, hasSmoothed } = splitData(plotRows);
+    const singletonRows = extractSingletonRows(
+      hasSmoothed ? smoothedData : plotRows,
+    );
     lastHasSmoothed = hasSmoothed;
-    const xDomain = computeXDomain(originalData.length > 0 ? originalData : plotRows);
     const xVegaField = escapeVegaField(x);
     const yVegaField = escapeVegaField(y);
     const colorVegaField = escapeVegaField(colorField);
@@ -166,13 +183,14 @@
     const xEnc = {
       field: xVegaField,
       type: "quantitative",
-      scale: { zero: false, ...(xDomain ? { domain: xDomain } : {}) },
+      scale: currentScales.x.scale,
+      ...(currentScales.x.axis ? { axis: currentScales.x.axis } : {}),
     };
     const yEnc = {
       field: yVegaField,
       type: "quantitative",
-      ...(preparedY.scale ? { scale: preparedY.scale } : {}),
-      ...(preparedY.axis ? { axis: preparedY.axis } : {}),
+      ...(currentScales.y.scale ? { scale: currentScales.y.scale } : {}),
+      ...(currentScales.y.axis ? { axis: currentScales.y.axis } : {}),
     };
     const colorEnc = hasColor
       ? {
@@ -250,6 +268,13 @@
       name: layerName,
     });
 
+    const singletonPointLayer = {
+      data: { name: "data_singletons", values: singletonRows },
+      mark: { type: "circle", clip: true, size: 45, opacity: 1 },
+      encoding: { x: xEnc, y: yEnc, ...colorEnc },
+      name: "singleton_points",
+    };
+
     if (hasSmoothed) {
       layers.push({
         data: { name: "data_original", values: originalData },
@@ -263,6 +288,7 @@
         encoding: { x: xEnc, y: yEnc, ...colorEnc, ...dashEnc },
         name: "plot",
       });
+      layers.push(singletonPointLayer);
       layers.push(
         hoverPointLayer({ data: { name: "data_smoothed", values: smoothedData } }, "hover_points"),
       );
@@ -273,6 +299,7 @@
         encoding: { x: xEnc, y: yEnc, ...colorEnc, ...dashEnc },
         name: "plot",
       });
+      layers.push(singletonPointLayer);
       layers.push(
         hoverPointLayer({ data: { name: "data_plot", values: plotRows } }, "hover_points"),
       );
@@ -319,18 +346,14 @@
     };
   }
 
-  function getStructuralKey(
-    preparedY = prepareYScale(data, y, yExtent, logScaleY),
-  ) {
-    const { originalData } = splitData(preparedY.data);
-    const xDomain = computeXDomain(
-      originalData.length > 0 ? originalData : preparedY.data,
-    );
+  function getStructuralKey(currentScales = preparedScales) {
+    const xDomain = currentScales.x.scale?.domain;
     const xKey = xDomain ? `${xDomain[0]},${xDomain[1]}` : "auto";
-    const yDomain = preparedY.scale?.domain;
+    const xScaleType = currentScales.x.useLogX ? "log" : "linear";
+    const yDomain = currentScales.y.scale?.domain;
     const yKey = yDomain ? `${yDomain[0]},${yDomain[1]}` : "auto";
-    const yScaleType = preparedY.useLogY ? "log" : "linear";
-    return `${y}\0${x}\0${colorSpecKey}\0${dashSpecKey}\0${title}\0${fullscreen}\0${!!onSelect}\0${xKey}\0${yKey}\0${yScaleType}`;
+    const yScaleType = currentScales.y.useLogY ? "log" : "linear";
+    return `${y}\0${x}\0${colorSpecKey}\0${dashSpecKey}\0${title}\0${fullscreen}\0${!!onSelect}\0${xKey}\0${xScaleType}\0${yKey}\0${yScaleType}`;
   }
 
   function replaceDataset(v, name, newData) {
@@ -338,23 +361,28 @@
     v.change(name, cs);
   }
 
-  function tryIncrementalUpdate(
-    preparedY = prepareYScale(data, y, yExtent, logScaleY),
-  ) {
+  function tryIncrementalUpdate(currentScales = preparedScales) {
     const view = viewManager.current;
     if (!view) return false;
 
-    const { originalData, smoothedData, hasSmoothed } = splitData(preparedY.data);
+    const { originalData, smoothedData, hasSmoothed } = splitData(
+      currentScales.data,
+    );
 
     if (hasSmoothed !== lastHasSmoothed) return false;
+
+    const singletonRows = extractSingletonRows(
+      hasSmoothed ? smoothedData : currentScales.data,
+    );
 
     try {
       if (hasSmoothed) {
         replaceDataset(view, "data_original", originalData);
         replaceDataset(view, "data_smoothed", smoothedData);
       } else {
-        replaceDataset(view, "data_plot", preparedY.data);
+        replaceDataset(view, "data_plot", currentScales.data);
       }
+      replaceDataset(view, "data_singletons", singletonRows);
 
       view.run();
       lastHasSmoothed = hasSmoothed;
@@ -381,9 +409,9 @@
     }
 
     const target = container;
-    const preparedY = prepareYScale(data, y, yExtent, logScaleY);
-    const spec = buildSpec(preparedY);
-    const structuralKey = getStructuralKey(preparedY);
+    const currentScales = preparedScales;
+    const spec = buildSpec(currentScales);
+    const structuralKey = getStructuralKey(currentScales);
 
     try {
       const result = await viewManager.replace(
@@ -412,9 +440,12 @@
           clearTimeout(debounceTimer);
           const range = value[Object.keys(value)[0]];
           if (!range || range.length !== 2) return;
+          const lo = Math.min(range[0], range[1]);
+          const hi = Math.max(range[0], range[1]);
+          if (!Number.isFinite(lo) || !Number.isFinite(hi) || lo === hi) return;
           debounceTimer = setTimeout(() => {
             lastSelectTime = Date.now();
-            onSelect(range);
+            onSelect([lo, hi]);
           }, 250);
         });
       }
@@ -430,10 +461,10 @@
       return;
     }
 
-    const preparedY = prepareYScale(data, y, yExtent, logScaleY);
-    const structuralKey = getStructuralKey(preparedY);
+    const currentScales = preparedScales;
+    const structuralKey = getStructuralKey(currentScales);
     if (viewManager.current && structuralKey === lastStructuralKey) {
-      if (tryIncrementalUpdate(preparedY)) return;
+      if (tryIncrementalUpdate(currentScales)) return;
     }
 
     await fullRender();
@@ -574,6 +605,7 @@
     colorSpecKey;
     dashSpecKey;
     xLim;
+    logScaleX;
     yExtent;
     logScaleY;
     title;
