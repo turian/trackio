@@ -71,6 +71,15 @@ export function resolveEffectiveXLim(xLim, logScaleX) {
   return isPositiveNumber(normalized[1]) ? normalized : undefined;
 }
 
+function buildLogAxis(domain) {
+  const isSubDecade = domain[1] / domain[0] < 10;
+  return {
+    tickCount: 7,
+    labelOverlap: "greedy",
+    ...(isSubDecade ? { labelExpr: "format(datum.value, '.10~g')" } : {}),
+  };
+}
+
 export function prepareXScale(data, xField, xLim, logScaleX) {
   const originals = data.filter(
     (d) => d.data_type === "original" || !d.data_type,
@@ -131,20 +140,11 @@ export function prepareXScale(data, xField, xLim, logScaleX) {
     domain = padConstantPositiveDomain(domain[0], preserveUpper);
   }
 
-  // On sub-decade log intervals (e.g. [80, 88] or [0.081, 0.089]), d3's default
-  // log tick formatter suppresses every candidate label. Format datum.value
-  // explicitly while keeping greedy overlap prevention.
-  const isSubDecade = domain[1] / domain[0] < 10;
-
   return {
     useLogX: true,
     data: positiveData,
     scale: { type: "log", domain },
-    axis: {
-      tickCount: 7,
-      labelOverlap: "greedy",
-      ...(isSubDecade ? { labelExpr: "format(datum.value, '.10~g')" } : {}),
-    },
+    axis: buildLogAxis(domain),
   };
 }
 
@@ -191,7 +191,7 @@ export function prepareYScale(data, yField, yExtent, logScaleY) {
     useLogY: true,
     data: positiveData,
     scale: { type: "log", domain },
-    axis: { tickCount: 7, labelOverlap: "greedy" },
+    axis: buildLogAxis(domain),
   };
 }
 

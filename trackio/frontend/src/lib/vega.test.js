@@ -162,6 +162,30 @@ describe("prepareYScale", () => {
     const { yLabels } = await renderLogYChart([0.9, 0.8, 0.7, 0.6], [0.6, 0.9], true);
 
     expect(yLabels).toEqual(["0.6", "0.7", "0.8", "0.9"]);
+
+    const narrowSmall = await renderLogYChart(
+      [0.089, 0.085, 0.081],
+      [0.081, 0.089],
+      true,
+    );
+    expect(narrowSmall.domain).toEqual([0.081, 0.089]);
+    expect(narrowSmall.yLabels.length).toBeGreaterThanOrEqual(2);
+    expect(
+      narrowSmall.yLabels.every((label) => {
+        const n = Number(label);
+        return Number.isFinite(n) && n >= 0.081 && n <= 0.089;
+      }),
+    ).toBe(true);
+
+    const narrowLarge = await renderLogYChart([88, 84, 80], [80, 88], true);
+    expect(narrowLarge.domain).toEqual([80, 88]);
+    expect(narrowLarge.yLabels.length).toBeGreaterThanOrEqual(2);
+    expect(
+      narrowLarge.yLabels.every((label) => {
+        const n = Number(label);
+        return Number.isFinite(n) && n >= 80 && n <= 88;
+      }),
+    ).toBe(true);
   });
 
   test("pads a constant positive domain so Vega-Lite renders surrounding ticks", async () => {
