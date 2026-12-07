@@ -5,7 +5,7 @@
     createVegaViewManager,
     observeNearViewport,
   } from "../lib/chartLifecycle.js";
-  import { createRunColorTooltip } from "../lib/tooltip.js";
+  import { createRunColorTooltipHandler } from "../lib/tooltip.js";
 
   let {
     items = [],
@@ -155,9 +155,9 @@
     if (barData.length === 0) return;
 
     const spec = buildSpec(barData);
-    const tooltip = createRunColorTooltip({
-      runLabel: "Run",
-      colorField: "key",
+    const tooltip = createRunColorTooltipHandler({
+      getRunLabel: () => "Run",
+      getColorField: () => "key",
       getColorMap: () => colorMap,
     });
 
@@ -167,7 +167,7 @@
           embed(target, spec, {
             actions: false,
             renderer: "canvas",
-            tooltip: tooltip.options,
+            tooltip,
           }),
         target,
       );
@@ -175,7 +175,6 @@
         if (result) viewManager.clear();
         return;
       }
-      tooltip.attach(result.view);
       requestAnimationFrame(() => {
         if (viewManager.current === result.view) result.view.resize();
       });

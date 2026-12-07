@@ -1,6 +1,7 @@
 import { describe, expect, test } from "vitest";
 import {
-  createRunColorTooltip,
+  createRunColorTooltipHandler,
+  formatTooltipWithRunColor,
   isSafeCssColor,
   resolveTooltipRunColor,
 } from "./tooltip.js";
@@ -94,45 +95,11 @@ describe("resolveTooltipRunColor", () => {
   });
 });
 
-describe("createRunColorTooltip", () => {
-  function attachToMockView(tooltipHelper) {
-    let html = "";
-    let currentHandler = (_handler, _event, _item, value) => {
-      html =
-        value == null || value === ""
-          ? ""
-          : tooltipHelper.options.formatTooltip(value);
-    };
-    const mockView = {
-      tooltip(fn) {
-        if (arguments.length === 0) return currentHandler;
-        currentHandler = fn;
-        return mockView;
-      },
-    };
-    tooltipHelper.attach(mockView);
-    return {
-      hover(item, value) {
-        currentHandler({}, {}, item, value);
-        return html;
-      },
-    };
-  }
-
+describe("formatTooltipWithRunColor", () => {
   test("renders .run-name-with-dot and .run-dot beside the run name row only", () => {
-    const helper = createRunColorTooltip({
-      runLabel: "series_key",
-      colorField: "series_key",
-      colorMap: { "run-a": "#EF4444", "run-b": "#3B82F6" },
-    });
-    const harness = attachToMockView(helper);
-
-    const html = harness.hover(
-      {
-        isVoronoi: true,
-        datum: { fill: "#EF4444", datum: { series_key: "run-a", run: "baseline" } },
-      },
+    const html = formatTooltipWithRunColor(
       { series_key: "baseline", step: 100, loss: 0.42 },
+      { runLabel: "series_key", color: "#EF4444" },
     );
 
     expect(html).toContain(
@@ -140,74 +107,81 @@ describe("createRunColorTooltip", () => {
     );
     expect(html).toContain('<tr><td class="key">step</td><td class="value">100</td></tr>');
     expect(html).toContain('<tr><td class="key">loss</td><td class="value">0.42</td></tr>');
-    // Only one dot in the table
     expect(html.match(/class="run-dot"/g)).toHaveLength(1);
   });
 
   test("escapes HTML in run names and keys and omits dot when color is unsafe or missing", () => {
-    const helper = createRunColorTooltip({
-      runLabel: "Run",
-      colorField: "key",
-      colorMap: {
-        safe: "#10B981",
-        bad: 'red" onclick="alert(1)',
-      },
-    });
-    const harness = attachToMockView(helper);
-
-    const xssHtml = harness.hover(
-      { fill: "#10B981", datum: { key: "safe" } },
+    const xssHtml = formatTooltipWithRunColor(
       { Run: '<img src=x onerror="alert(1)">&test', value: 1 },
+      { runLabel: "Run", color: "#10B981" },
     );
-    expect(xssHtml).toContain("&lt;img src=x onerror=\"alert(1)\">&amp;test");
+    expect(xssHtml).toContain('&lt;img src=x onerror="alert(1)">&amp;test');
     expect(xssHtml).not.toContain("<img");
     expect(xssHtml).toContain('style="background:#10B981"');
 
-    const unsafeColorHtml = harness.hover(
-      { fill: "transparent", datum: { key: "bad" } },
+    const unsafeHtml = formatTooltipWithRunColor(
       { Run: "bad-run", value: 2 },
+      { runLabel: "Run", color: 'red" onclick="alert(1)' },
     );
-    expect(unsafeColorHtml).not.toContain("run-dot");
-    expect(unsafeColorHtml).toContain("bad-run");
+    expect(unsafeHtml).not.toContain("run-dot");
+    expect(unsafeHtml).toContain("bad-run");
   });
 
-  test("omits dot when runLabel is empty and resets activeColor even if base handler throws", () => {
-    const helper = createRunColorTooltip({
-      runLabel: "Run",
-      colorField: "key",
-      colorMap: { a: "#3B82F6" },
-    });
+  test("preserves title and handles primitives, arrays, empty objects, and circular objects safely", () => {
+    const withTitle = formatTooltipWithRunColor(
+      { title: "Loss", Run: "run-1", value: 0.5 },
+      { runLabel: "Run", color: "#3B82F6" },
+    );
+    expect(withTitle).toContain("<h2>Loss</h2>");
+    expect(withTitle).toContain('style="background:#3B82F6"');
 
-    let currentHandler = () => {
-      throw new Error("boom");
-    };
-    const mockView = {
-      tooltip(fn) {
-        if (arguments.length === 0) return currentHandler;
-        currentHandler = fn;
-        return mockView;
-      },
-    };
-    helper.attach(mockView);
-
-    expect(() =>
-      currentHandler({}, {}, { fill: "#3B82F6", datum: { key: "a" } }, { Run: "a" }),
-    ).toThrow("boom");
-
-    // Calling formatTooltip directly afterwards must not see stale activeColor from the failed call.
-    const directHtml = helper.options.formatTooltip({ Run: "a" });
-    expect(directHtml).not.toContain("run-dot");
-  });
-
-  test("handles primitives, arrays, empty objects, and circular objects safely", () => {
-    const helper = createRunColorTooltip({ runLabel: "Run" });
-    expect(helper.options.formatTooltip("hello <world>")).toBe("hello &lt;world>");
-    expect(helper.options.formatTooltip(["a", "b"])).toBe("[a, b]");
-    expect(helper.options.formatTooltip({})).toBe("{}");
+    expect(formatTooltipWithRunColor("hello <world>", { runLabel: "Run", color: "#3B82F6" })).toBe(
+      "hello &lt;world>",
+    );
+    expect(formatTooltipWithRunColor(["a", "b"], { runLabel: "Run", color: "#3B82F6" })).toBe(
+      "[a, b]",
+    );
+    expect(formatTooltipWithRunColor({}, { runLabel: "Run", color: "#3B82F6" })).toBe("{}");
 
     const circular = { name: "x" };
     circular.self = circular;
-    const html = helper.options.formatTooltip({ meta: circular });
+    const html = formatTooltipWithRunColor(
+      { Run: "run-1", meta: circular },
+      { runLabel: "Run", color: "#3B82F6" },
+    );
     expect(html).toContain("[Circular]");
+  });
+});
+
+describe("createRunColorTooltipHandler", () => {
+  test("passes resolved run color into formatTooltip and clears it even if base handler throws", () => {
+    let lastHtml = "";
+    let capturedFormatTooltip = null;
+    let shouldThrow = false;
+
+    const wrapped = createRunColorTooltipHandler({
+      getRunLabel: () => "Run",
+      getColorField: () => "key",
+      getColorMap: () => ({ a: "#3B82F6" }),
+      createBaseHandler: ({ formatTooltip }) => {
+        capturedFormatTooltip = formatTooltip;
+        return (_handler, _event, _item, value) => {
+          if (shouldThrow) throw new Error("boom");
+          lastHtml = value == null || value === "" ? "" : formatTooltip(value);
+        };
+      },
+    });
+
+    wrapped({}, {}, { fill: "#3B82F6", datum: { key: "a" } }, { Run: "alpha", value: 1 });
+    expect(lastHtml).toContain('style="background:#3B82F6"');
+    expect(lastHtml).toContain("alpha");
+
+    shouldThrow = true;
+    expect(() =>
+      wrapped({}, {}, { fill: "#3B82F6", datum: { key: "a" } }, { Run: "alpha" }),
+    ).toThrow("boom");
+
+    // Calling formatTooltip outside an active hover must not see stale activeColor.
+    expect(capturedFormatTooltip({ Run: "alpha" })).not.toContain("run-dot");
   });
 });
