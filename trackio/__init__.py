@@ -1080,13 +1080,7 @@ def delete_project(project: str, force: bool = False) -> bool:
             return False
 
     try:
-        SQLiteStorage._close_and_invalidate_project_db(project, db_path)
-        db_path.unlink()
-
-        for suffix in ("-wal", "-shm"):
-            sidecar = Path(str(db_path) + suffix)
-            if sidecar.exists():
-                sidecar.unlink()
+        SQLiteStorage.delete_project_db_files(project, db_path)
 
         for parquet_path in SQLiteStorage._project_parquet_paths(db_path):
             if parquet_path.exists():

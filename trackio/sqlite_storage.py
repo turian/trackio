@@ -1,4 +1,5 @@
 import atexit
+import copy
 import hashlib
 import json as json_mod
 import os
@@ -141,6 +142,7 @@ def _configure_sqlite_pragmas(conn: sqlite3.Connection) -> None:
 
 
 _persistent_connections: dict[str, sqlite3.Connection] = {}
+_persistent_connection_file_ids: dict[str, tuple[int, int] | None] = {}
 _persistent_lock = Lock()
 _db_access_locks: dict[str, Lock] = {}
 
@@ -157,29 +159,50 @@ def _get_or_create_persistent_conn(
     db_path: Path, timeout: float = 30.0
 ) -> sqlite3.Connection:
     key = str(db_path)
+    current_file_id = _db_file_identity(db_path)
+    replaced_on_disk = False
     with _persistent_lock:
         conn = _persistent_connections.get(key)
         if conn is not None:
-            try:
-                conn.execute("SELECT 1")
-                return conn
-            except sqlite3.Error:
+            cached_file_id = _persistent_connection_file_ids.get(key)
+            if (
+                current_file_id is not None
+                and cached_file_id is not None
+                and cached_file_id != current_file_id
+            ):
+                replaced_on_disk = True
                 try:
                     conn.close()
                 except sqlite3.Error:
                     pass
                 _persistent_connections.pop(key, None)
+                _persistent_connection_file_ids.pop(key, None)
+            else:
+                try:
+                    conn.execute("SELECT 1")
+                    return conn
+                except sqlite3.Error:
+                    try:
+                        conn.close()
+                    except sqlite3.Error:
+                        pass
+                    _persistent_connections.pop(key, None)
+                    _persistent_connection_file_ids.pop(key, None)
         conn = sqlite3.connect(str(db_path), timeout=timeout, check_same_thread=False)
         _configure_sqlite_pragmas(conn)
         conn.execute("SELECT 1")
         _persistent_connections[key] = conn
-        return conn
+        _persistent_connection_file_ids[key] = _db_file_identity(db_path)
+    if replaced_on_disk:
+        _invalidate_db_caches(db_path)
+    return conn
 
 
 def _close_persistent_connection(db_path: Path) -> None:
     key = str(db_path)
     with _persistent_lock:
         conn = _persistent_connections.pop(key, None)
+        _persistent_connection_file_ids.pop(key, None)
     if conn is not None:
         try:
             conn.close()
@@ -195,6 +218,7 @@ def _close_all_persistent_connections() -> None:
             except sqlite3.Error:
                 pass
         _persistent_connections.clear()
+        _persistent_connection_file_ids.clear()
 
 
 atexit.register(_close_all_persistent_connections)
@@ -378,6 +402,33 @@ def _logs_read_cache_key(
     )
 
 
+def _clone_log_rows(logs: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Clone cached log rows so callers cannot mutate cached nested structures."""
+    _dict = dict
+    _list = list
+    _deepcopy = copy.deepcopy
+    cloned: list[dict[str, Any]] = []
+    for row in logs:
+        has_nested = False
+        for value in row.values():
+            tv = type(value)
+            if tv is _dict or tv is _list:
+                has_nested = True
+                break
+        if not has_nested:
+            cloned.append({**row})
+        else:
+            cloned.append(
+                {
+                    key: _deepcopy(value)
+                    if (type(value) is _dict or type(value) is _list)
+                    else value
+                    for key, value in row.items()
+                }
+            )
+    return cloned
+
+
 def _logs_read_cache_get(
     key: _LOGS_READ_CACHE_KEY, token: _LOGS_READ_CACHE_TOKEN
 ) -> list[dict[str, Any]] | None:
@@ -392,7 +443,7 @@ def _logs_read_cache_get(
         # Refresh recency for LRU eviction.
         del _LOGS_READ_CACHE[key]
         _LOGS_READ_CACHE[key] = item
-    return [{**d} for d in logs]
+    return _clone_log_rows(logs)
 
 
 def _logs_read_cache_put(
@@ -405,7 +456,7 @@ def _logs_read_cache_put(
         return
     if _db_file_identity(db_path) != token[1]:
         return
-    snapshot = [{**d} for d in logs]
+    snapshot = _clone_log_rows(logs)
     db_key = str(db_path)
     with _LOGS_READ_CACHE_LOCK:
         if _DB_INSTANCE_EPOCHS.get(db_key, 0) != token[0]:
@@ -1265,6 +1316,17 @@ class SQLiteStorage:
         return _RUN_REVISIONS_REQUIRED_OBJECTS.issubset(found)
 
     @staticmethod
+    def _cleanup_db_sidecars(db_path: Path) -> None:
+        """Remove leftover -wal/-shm/-journal files for a DB basename."""
+        for suffix in ("-wal", "-shm", "-journal"):
+            sidecar = Path(str(db_path) + suffix)
+            try:
+                if sidecar.exists():
+                    sidecar.unlink()
+            except Exception:
+                pass
+
+    @staticmethod
     def replace_project_db(project: str, source_path: str | Path) -> Path:
         """Atomically replace a project's SQLite database file and invalidate caches."""
         db_path = SQLiteStorage.get_project_db_path(project)
@@ -1279,9 +1341,8 @@ class SQLiteStorage:
                 try:
                     os.close(tmp_fd)
                     shutil.copyfile(source_path, tmp_path)
-                    SQLiteStorage._cleanup_wal_sidecars(db_path)
                     os.replace(tmp_path, db_path)
-                    SQLiteStorage._cleanup_wal_sidecars(db_path)
+                    SQLiteStorage._cleanup_db_sidecars(db_path)
                 except BaseException:
                     try:
                         tmp_path.unlink(missing_ok=True)
@@ -1292,10 +1353,14 @@ class SQLiteStorage:
         return db_path
 
     @staticmethod
-    def _close_and_invalidate_project_db(project: str, db_path: Path) -> None:
-        with _get_db_access_lock(db_path):
-            _close_persistent_connection(db_path)
-            _invalidate_db_caches(db_path, project=project)
+    def delete_project_db_files(project: str, db_path: Path) -> None:
+        """Close persistent connections, unlink DB + sidecars, and invalidate caches under locks."""
+        with SQLiteStorage._get_process_lock(project):
+            with _get_db_access_lock(db_path):
+                _close_persistent_connection(db_path)
+                db_path.unlink()
+                SQLiteStorage._cleanup_db_sidecars(db_path)
+                _invalidate_db_caches(db_path, project=project)
 
     @staticmethod
     def _apply_schema_migrations(cursor: sqlite3.Cursor) -> None:
@@ -3354,7 +3419,7 @@ class SQLiteStorage:
                     for run, run_id in run_specs:
                         if supports_run_ids:
                             if run_id is not None:
-                                resolved_identities.append(("run_id", run_id))
+                                resolved_identities.append(("run_id", str(run_id)))
                             elif run is not None:
                                 if run not in name_resolution_cache:
                                     cursor.execute(
@@ -3370,7 +3435,7 @@ class SQLiteStorage:
                                     )
                                     row = cursor.fetchone()
                                     name_resolution_cache[run] = (
-                                        row[0] if row is not None else None
+                                        str(row[0]) if row is not None else None
                                     )
                                 resolved_id = name_resolution_cache[run]
                                 resolved_identities.append(
@@ -3383,7 +3448,9 @@ class SQLiteStorage:
                         else:
                             resolved = run if run is not None else run_id
                             resolved_identities.append(
-                                ("run_name", resolved) if resolved is not None else None
+                                ("run_name", str(resolved))
+                                if resolved is not None
+                                else None
                             )
 
                     revs: dict[str, int] = {}
@@ -3409,7 +3476,7 @@ class SQLiteStorage:
                                 f"WHERE run_id IN ({placeholders})",
                                 chunk,
                             ):
-                                revs[row[0]] = row[1]
+                                revs[str(row[0])] = row[1]
 
                     fetched_in_batch: dict[tuple[str, str], list[dict[str, Any]]] = {}
                     for index, identity in enumerate(resolved_identities):
@@ -3436,9 +3503,9 @@ class SQLiteStorage:
                                 results[index] = cached
                                 continue
                             if identity in fetched_in_batch:
-                                results[index] = [
-                                    {**d} for d in fetched_in_batch[identity]
-                                ]
+                                results[index] = _clone_log_rows(
+                                    fetched_in_batch[identity]
+                                )
                                 continue
                             logs = SQLiteStorage._fetch_metric_logs_with_cursor(
                                 cursor,
@@ -3448,12 +3515,12 @@ class SQLiteStorage:
                             )
                             fetched_in_batch[identity] = logs
                             _logs_read_cache_put(db_path, cache_key, token, logs)
-                            results[index] = [{**d} for d in logs]
+                            results[index] = _clone_log_rows(logs)
                         else:
                             if identity in fetched_in_batch:
-                                results[index] = [
-                                    {**d} for d in fetched_in_batch[identity]
-                                ]
+                                results[index] = _clone_log_rows(
+                                    fetched_in_batch[identity]
+                                )
                                 continue
                             logs = SQLiteStorage._fetch_metric_logs_with_cursor(
                                 cursor,
@@ -3462,7 +3529,7 @@ class SQLiteStorage:
                                 scalar_only=scalar_only,
                             )
                             fetched_in_batch[identity] = logs
-                            results[index] = [{**d} for d in logs]
+                            results[index] = _clone_log_rows(logs)
         except sqlite3.OperationalError as e:
             if "no such table: metrics" in str(e):
                 return [[] for _ in run_specs]

@@ -674,3 +674,143 @@ def test_streaming_subsampler_boundary_counts_with_non_scalar_rows(
         )
 
     assert actual == expected
+
+
+def test_replace_project_db_cleans_hot_journal_and_preserves_wal_on_error(
+    temp_dir, tmp_path, monkeypatch
+):
+    project = "replace-sidecar-proj"
+    SQLiteStorage.log(project, "r", {"loss": 1.0}, step=0, run_id="id1")
+    db_path = SQLiteStorage.get_project_db_path(project)
+
+    # Plant a stale rollback -journal sidecar next to the target DB
+    journal_path = Path(str(db_path) + "-journal")
+    journal_path.write_bytes(b"stale-rollback-journal")
+
+    # Build replacement DB
+    alt_dir = tmp_path / "alt"
+    alt_dir.mkdir()
+    orig_ss_dir = ss.TRACKIO_DIR
+    orig_u_dir = trackio.utils.TRACKIO_DIR
+    try:
+        ss.TRACKIO_DIR = alt_dir
+        trackio.utils.TRACKIO_DIR = alt_dir
+        SQLiteStorage.log(project, "r", {"loss": 42.0}, step=0, run_id="id1")
+        src_db = SQLiteStorage.get_project_db_path(project)
+    finally:
+        ss.TRACKIO_DIR = orig_ss_dir
+        trackio.utils.TRACKIO_DIR = orig_u_dir
+
+    # If os.replace fails, existing WAL sidecar must NOT be deleted beforehand
+    wal_path = Path(str(db_path) + "-wal")
+    wal_path.write_bytes(b"existing-wal")
+    orig_replace = os.replace
+
+    def fail_replace(src, dst):
+        raise OSError("simulated replace failure")
+
+    monkeypatch.setattr(os, "replace", fail_replace)
+    with pytest.raises(OSError, match="simulated replace failure"):
+        SQLiteStorage.replace_project_db(project, src_db)
+    assert wal_path.exists()
+
+    # Successful replace swaps DB and removes stale -wal, -shm, and -journal
+    monkeypatch.setattr(os, "replace", orig_replace)
+    SQLiteStorage.replace_project_db(project, src_db)
+    assert not journal_path.exists()
+    assert not wal_path.exists()
+    assert [
+        r["loss"]
+        for r in SQLiteStorage.get_logs(project, run_id="id1", scalar_only=True)
+    ] == [42.0]
+
+
+def test_spaces_persistent_conn_reopens_after_external_rename(
+    temp_dir, tmp_path, monkeypatch
+):
+    monkeypatch.setenv("SYSTEM", "spaces")
+    monkeypatch.delenv("TRACKIO_DISABLE_LOGS_CACHE", raising=False)
+    project = "ext-rename-spaces"
+    try:
+        SQLiteStorage.log(project, "r", {"loss": 1.0}, step=0, run_id="id1")
+        assert [
+            r["loss"]
+            for r in SQLiteStorage.get_logs(project, run_id="id1", scalar_only=True)
+        ] == [1.0]
+        db_path = SQLiteStorage.get_project_db_path(project)
+
+        # Build replacement DB at a separate path and swap externally via os.replace
+        alt_dir = tmp_path / "ext"
+        alt_dir.mkdir()
+        orig_ss_dir = ss.TRACKIO_DIR
+        orig_u_dir = trackio.utils.TRACKIO_DIR
+        try:
+            ss.TRACKIO_DIR = alt_dir
+            trackio.utils.TRACKIO_DIR = alt_dir
+            SQLiteStorage.log(project, "r", {"loss": 88.0}, step=0, run_id="id1")
+            src_db = SQLiteStorage.get_project_db_path(project)
+            ss._close_persistent_connection(src_db)
+        finally:
+            ss.TRACKIO_DIR = orig_ss_dir
+            trackio.utils.TRACKIO_DIR = orig_u_dir
+
+        os.replace(src_db, db_path)
+
+        # Persistent connection must detect inode change, reopen, and return new data
+        assert [
+            r["loss"]
+            for r in SQLiteStorage.get_logs(project, run_id="id1", scalar_only=True)
+        ] == [88.0]
+        assert [
+            r["loss"]
+            for r in SQLiteStorage.get_logs(project, run_id="id1", scalar_only=True)
+        ] == [88.0]
+    finally:
+        ss._close_all_persistent_connections()
+
+
+def test_numeric_run_id_in_batch_invalidates_correctly(temp_dir, monkeypatch):
+    monkeypatch.delenv("TRACKIO_DISABLE_LOGS_CACHE", raising=False)
+    project = "numeric-rid-proj"
+    SQLiteStorage.log(project, "r", {"loss": 1.0}, step=0, run_id="123")
+
+    first = SQLiteStorage.get_logs_batch(
+        project, [{"run": "r", "run_id": 123}], max_points=3000, scalar_only=True
+    )
+    assert [r["loss"] for r in first[0]["logs"]] == [1.0]
+
+    SQLiteStorage.log(project, "r", {"loss": 0.5}, step=1, run_id="123")
+
+    second = SQLiteStorage.get_logs_batch(
+        project, [{"run": "r", "run_id": 123}], max_points=3000, scalar_only=True
+    )
+    assert [r["loss"] for r in second[0]["logs"]] == [1.0, 0.5]
+
+
+def test_mutating_nested_returned_metrics_does_not_corrupt_cache(temp_dir, monkeypatch):
+    monkeypatch.delenv("TRACKIO_DISABLE_LOGS_CACHE", raising=False)
+    project = "nested-mutation-proj"
+    SQLiteStorage.log(
+        project,
+        "r",
+        {
+            "hist": {
+                "_type": "trackio.histogram",
+                "bins": [0.0, 1.0],
+                "values": [3],
+            }
+        },
+        step=0,
+        run_id="rid-h",
+    )
+
+    first = SQLiteStorage.get_logs(
+        project, run_id="rid-h", max_points=3000, scalar_only=True
+    )
+    assert first[0]["hist"]["values"] == [3]
+    first[0]["hist"]["values"][0] = 99
+
+    second = SQLiteStorage.get_logs(
+        project, run_id="rid-h", max_points=3000, scalar_only=True
+    )
+    assert second[0]["hist"]["values"] == [3]
