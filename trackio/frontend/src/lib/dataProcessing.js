@@ -177,16 +177,36 @@ export function computeOutlierYExtent(
   }
 
   const samples = logScale ? valid.map((v) => Math.log10(v)) : valid;
-  let sum = 0;
-  for (const x of samples) sum += x;
-  const mean = sum / samples.length;
+  let maxAbs = 0;
+  for (const x of samples) {
+    const a = Math.abs(x);
+    if (a > maxAbs) maxAbs = a;
+  }
+  if (maxAbs === 0) {
+    return [yMin, yMax];
+  }
+
+  let scaledSum = 0;
+  for (const x of samples) scaledSum += x / maxAbs;
+  const scaledMean = scaledSum / samples.length;
+
+  let maxScaledDev = 0;
+  for (const x of samples) {
+    const d = Math.abs(x / maxAbs - scaledMean);
+    if (d > maxScaledDev) maxScaledDev = d;
+  }
+  if (!Number.isFinite(maxScaledDev) || maxScaledDev <= 0) {
+    return [yMin, yMax];
+  }
 
   let sqSum = 0;
   for (const x of samples) {
-    const d = x - mean;
+    const d = (x / maxAbs - scaledMean) / maxScaledDev;
     sqSum += d * d;
   }
-  const std = Math.sqrt(sqSum / samples.length);
+  const scaledStd = maxScaledDev * Math.sqrt(sqSum / samples.length);
+  const mean = scaledMean * maxAbs;
+  const std = scaledStd * maxAbs;
   if (!Number.isFinite(std) || std <= 0) {
     return [yMin, yMax];
   }
@@ -205,6 +225,21 @@ export function computeOutlierYExtent(
   return [lo, hi];
 }
 
+function collectFiniteValues(rows, yField) {
+  const values = [];
+  let yMin = Infinity;
+  let yMax = -Infinity;
+  for (const r of rows) {
+    const v = r[yField];
+    if (typeof v === "number" && Number.isFinite(v)) {
+      values.push(v);
+      if (v < yMin) yMin = v;
+      if (v > yMax) yMax = v;
+    }
+  }
+  return { values, yMin, yMax };
+}
+
 export function computeVisibleYExtent(
   originals,
   xColumn,
@@ -217,37 +252,39 @@ export function computeVisibleYExtent(
   const s = Number(outlierSigma);
   const applyOutliers = removeOutliers && Number.isFinite(s) && s > 0;
 
-  let extentRows = originals;
-  if (applyOutliers && xLim) {
+  if (!applyOutliers) {
+    const { values, yMin, yMax } = collectFiniteValues(originals, yField);
+    return values.length > 0 ? [yMin, yMax] : undefined;
+  }
+
+  // Only rows with a finite X coordinate are plotted by Vega-Lite.
+  const plotted = originals.filter(
+    (r) => typeof r[xColumn] === "number" && Number.isFinite(r[xColumn]),
+  );
+  const baseRows = plotted.length > 0 ? plotted : originals;
+
+  let stats = collectFiniteValues(baseRows, yField);
+  if (xLim) {
     const lo = Math.min(xLim[0], xLim[1]);
     const hi = Math.max(xLim[0], xLim[1]);
-    const inWindow = originals.filter(
-      (r) =>
-        typeof r[xColumn] === "number" &&
-        r[xColumn] >= lo &&
-        r[xColumn] <= hi,
+    const inWindow = baseRows.filter(
+      (r) => r[xColumn] >= lo && r[xColumn] <= hi,
     );
-    if (inWindow.length > 0) {
-      extentRows = inWindow;
+    const windowStats = collectFiniteValues(inWindow, yField);
+    // Keep a nonzero Y spread when zooming around a single sample so sloped
+    // segments to retained neighboring points are not flattened.
+    if (
+      windowStats.values.length > 0 &&
+      (windowStats.yMin < windowStats.yMax || stats.yMin === stats.yMax)
+    ) {
+      stats = windowStats;
     }
   }
 
-  const values = [];
-  let yMin = Infinity;
-  let yMax = -Infinity;
-  for (const r of extentRows) {
-    const v = r[yField];
-    if (typeof v === "number" && Number.isFinite(v)) {
-      values.push(v);
-      if (v < yMin) yMin = v;
-      if (v > yMax) yMax = v;
-    }
-  }
-  if (values.length === 0) return undefined;
-  if (!applyOutliers) return [yMin, yMax];
+  if (stats.values.length === 0) return undefined;
 
-  const clipped = computeOutlierYExtent(values, s, { logScale });
-  return clipped ?? [yMin, yMax];
+  const clipped = computeOutlierYExtent(stats.values, s, { logScale });
+  return clipped ?? [stats.yMin, stats.yMax];
 }
 
 export function computeMetricPlotData(

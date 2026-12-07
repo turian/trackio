@@ -291,4 +291,49 @@ describe("computeMetricPlotData outlier removal", () => {
     expect(clipped.yExtent[1]).toBeCloseTo(expected[1], 6);
     expect(clipped.yExtent[1]).toBeLessThan(Math.log10(1000));
   });
+
+  test("ignores rows with missing custom x-axis values when computing outlier extent", () => {
+    const logs = Array.from({ length: 20 }, (_, step) => ({
+      step,
+      ...(step >= 18 ? { epoch: step - 17 } : {}),
+      loss: step < 18 ? 100 : 1,
+    }));
+    const { rows, xColumn } = processRunData(logs, "run-1", 0, "epoch", false, false);
+    const { yExtent } = computeMetricPlotData(rows, xColumn, "loss", null, {
+      removeOutliers: true,
+      outlierSigma: 2,
+    });
+    expect(yExtent).toEqual([1, 1]);
+  });
+
+  test("preserves nonzero yExtent when zoomed tightly around a single sample", () => {
+    const logs = [
+      { step: 0, loss: 10 },
+      { step: 1, loss: 20 },
+      { step: 2, loss: 30 },
+    ];
+    const { rows } = processRunData(logs, "run-1", 0, "step", false, false);
+    const { yExtent } = computeMetricPlotData(rows, "step", "loss", [0.75, 1.25], {
+      removeOutliers: true,
+      outlierSigma: 2,
+    });
+    expect(yExtent).toEqual([10, 30]);
+  });
+
+  test("avoids variance overflow and underflow on extreme-magnitude finite series", () => {
+    const base = [1, 1, 1, 1, 1, 1, 1, 1, 1, 100];
+    const huge = computeOutlierYExtent(
+      base.map((v) => v * 1e198),
+      2,
+    );
+    expect(huge[0]).toBeCloseTo(1e198, -192);
+    expect(huge[1] / 1e198).toBeCloseTo(70.3, 6);
+
+    const tiny = computeOutlierYExtent(
+      base.map((v) => v * 1e-202),
+      2,
+    );
+    expect(tiny[0] / 1e-202).toBeCloseTo(1, 6);
+    expect(tiny[1] / 1e-202).toBeCloseTo(70.3, 6);
+  });
 });
