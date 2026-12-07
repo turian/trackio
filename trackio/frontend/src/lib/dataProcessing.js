@@ -1,3 +1,5 @@
+import { isPositiveNumber, resolveEffectiveXLim } from "./vega.js";
+
 const RESERVED_KEYS = [
   "project",
   "run",
@@ -12,8 +14,8 @@ export function processRunData(
   run,
   smoothingGranularity,
   xAxis,
-  logScaleX,
-  logScaleY,
+  logScaleX = false,
+  logScaleY = false,
 ) {
   if (!logs || logs.length === 0) return null;
 
@@ -37,34 +39,10 @@ export function processRunData(
     xColumn = xAxis;
   }
 
-  if (logScaleX) {
-    rows.forEach((r) => {
-      if (r[xColumn] != null) {
-        const v = r[xColumn];
-        if (xColumn === "time") {
-          r[xColumn] = Math.log10(Math.max(v, 0) + 1);
-        } else {
-          r[xColumn] = v <= 0 ? Math.log10(Math.max(v, 0) + 1) : Math.log10(v);
-        }
-      }
-    });
-  }
-
   const numericCols = getNumericColumns(rows);
   const yCols = numericCols.filter(
     (c) => !RESERVED_KEYS.includes(c) && c !== xColumn,
   );
-
-  if (logScaleY) {
-    rows.forEach((r) => {
-      yCols.forEach((col) => {
-        if (r[col] != null && typeof r[col] === "number") {
-          const v = r[col];
-          r[col] = v <= 0 ? Math.log10(Math.max(v, 0) + 1) : Math.log10(v);
-        }
-      });
-    });
-  }
 
   const runId = typeof run === "string" ? run : (run?.id ?? run?.name);
   const runName = typeof run === "string" ? run : (run?.name ?? run?.id);
@@ -77,8 +55,14 @@ export function processRunData(
       series_key: runId,
       data_type: "original",
     }));
-    const smoothed = smoothData(rows, yCols, smoothingGranularity).map(
-      (r) => ({
+    const smoothed = smoothData(
+      rows,
+      yCols,
+      smoothingGranularity,
+      xColumn,
+      logScaleX,
+      logScaleY,
+    ).map((r) => ({
         ...r,
         run: runName,
         run_id: runId,
@@ -101,19 +85,50 @@ export function processRunData(
   };
 }
 
-function smoothData(rows, cols, windowSize) {
+function smoothData(
+  rows,
+  cols,
+  windowSize,
+  xColumn = "step",
+  logScaleX = false,
+  logScaleY = false,
+) {
   const w = Math.max(3, Math.min(windowSize, rows.length));
   const half = Math.floor(w / 2);
   const prefixSums = {};
   const prefixCounts = {};
+  const positiveOnlyXCols = {};
+  const positiveOnlyYCols = {};
   cols.forEach((col) => {
+    const positiveOnlyX =
+      logScaleX &&
+      rows.some(
+        (row) =>
+          isPositiveNumber(row[xColumn]) &&
+          typeof row[col] === "number" &&
+          Number.isFinite(row[col]),
+      );
+    const positiveOnlyY =
+      logScaleY &&
+      rows.some(
+        (row) =>
+          (!positiveOnlyX || isPositiveNumber(row[xColumn])) &&
+          isPositiveNumber(row[col]),
+      );
+    positiveOnlyXCols[col] = positiveOnlyX;
+    positiveOnlyYCols[col] = positiveOnlyY;
     const sums = new Float64Array(rows.length + 1);
     const counts = new Uint32Array(rows.length + 1);
     for (let i = 0; i < rows.length; i++) {
       const value = rows[i][col];
-      const isNumeric = value != null && typeof value === "number";
-      sums[i + 1] = sums[i] + (isNumeric ? value : 0);
-      counts[i + 1] = counts[i] + (isNumeric ? 1 : 0);
+      const isNumeric =
+        value != null && typeof value === "number" && Number.isFinite(value);
+      const include =
+        isNumeric &&
+        (!positiveOnlyX || isPositiveNumber(rows[i][xColumn])) &&
+        (!positiveOnlyY || isPositiveNumber(value));
+      sums[i + 1] = sums[i] + (include ? value : 0);
+      counts[i + 1] = counts[i] + (include ? 1 : 0);
     }
     prefixSums[col] = sums;
     prefixCounts[col] = counts;
@@ -124,6 +139,8 @@ function smoothData(rows, cols, windowSize) {
     const end = Math.min(rows.length, i + half + 1);
     cols.forEach((col) => {
       if (row[col] == null || typeof row[col] !== "number") return;
+      if (positiveOnlyXCols[col] && !isPositiveNumber(row[xColumn])) return;
+      if (positiveOnlyYCols[col] && !isPositiveNumber(row[col])) return;
       const count = prefixCounts[col][end] - prefixCounts[col][start];
       smoothed[col] =
         count > 0
@@ -151,14 +168,35 @@ export function getMetricColumns(rows) {
   return getNumericColumns(rows).filter((c) => !RESERVED_KEYS.includes(c));
 }
 
-export function computeMetricPlotData(masterData, xColumn, metric, xLim) {
+export function computeMetricPlotData(
+  masterData,
+  xColumn,
+  metric,
+  xLim,
+  logScaleX = false,
+  logScaleY = false,
+) {
   let relevant = masterData.filter(
     (r) => r[metric] != null && r[metric] !== undefined,
   );
-  if (xLim) {
+  // Filter non-positive X and Y values before zoom-bridging, yExtent, and downsampling
+  // so hidden <= 0 samples don't distort yExtent, bridge across <= 0, or skew bins.
+  const filterPositiveX =
+    logScaleX && relevant.some((r) => isPositiveNumber(r[xColumn]));
+  if (filterPositiveX) {
+    relevant = relevant.filter((r) => isPositiveNumber(r[xColumn]));
+  }
+  const filterPositiveY =
+    logScaleY && relevant.some((r) => isPositiveNumber(r[metric]));
+  if (filterPositiveY) {
+    relevant = relevant.filter((r) => isPositiveNumber(r[metric]));
+  }
+  const effectiveXLim = resolveEffectiveXLim(xLim, filterPositiveX);
+  if (effectiveXLim) {
+    const [loLim, hiLim] = effectiveXLim;
     const groups = new Map();
     for (const r of relevant) {
-        const key = `${r.series_key || r.run || ""}\0${r.data_type || "original"}`;
+      const key = `${r.series_key || r.run || ""}\0${r.data_type || "original"}`;
       if (!groups.has(key)) groups.set(key, []);
       groups.get(key).push(r);
     }
@@ -167,8 +205,8 @@ export function computeMetricPlotData(masterData, xColumn, metric, xLim) {
       rows.sort((a, b) => a[xColumn] - b[xColumn]);
       let lo = 0;
       let hi = rows.length - 1;
-      while (lo < rows.length && rows[lo][xColumn] < xLim[0]) lo++;
-      while (hi >= 0 && rows[hi][xColumn] > xLim[1]) hi--;
+      while (lo < rows.length && rows[lo][xColumn] < loLim) lo++;
+      while (hi >= 0 && rows[hi][xColumn] > hiLim) hi--;
       lo = Math.max(0, lo - 1);
       hi = Math.min(rows.length - 1, hi + 1);
       filtered.push(...rows.slice(lo, hi + 1));
@@ -192,15 +230,28 @@ export function computeMetricPlotData(masterData, xColumn, metric, xLim) {
     if (yMin !== Infinity) yExtent = [yMin, yMax];
   }
   return {
-    data: downsample(relevant, xColumn, metric, "series_key", xLim, [
-      "run",
+    data: downsample(
+      relevant,
+      xColumn,
+      metric,
       "series_key",
-    ]).data,
+      effectiveXLim ?? null,
+      ["run", "series_key"],
+      filterPositiveX,
+    ).data,
     yExtent,
   };
 }
 
-function downsampleImpl(data, x, y, colorField, xLim, extraFields = []) {
+function downsampleImpl(
+  data,
+  x,
+  y,
+  colorField,
+  xLim,
+  extraFields = [],
+  logScaleX = false,
+) {
   const columns = [x, y];
   if (colorField && Object.hasOwn(data[0], colorField)) {
     columns.push(colorField);
@@ -215,14 +266,31 @@ function downsampleImpl(data, x, y, colorField, xLim, extraFields = []) {
     return out;
   });
 
-  const dataXMin = Math.min(...filtered.map((r) => r[x]).filter((v) => v != null));
-  const dataXMax = Math.max(...filtered.map((r) => r[x]).filter((v) => v != null));
+  let dataXMin = Infinity;
+  let dataXMax = -Infinity;
+  let posDataXMin = Infinity;
+  let posDataXMax = -Infinity;
+  for (const r of filtered) {
+    const v = r[x];
+    if (typeof v === "number" && Number.isFinite(v)) {
+      if (v < dataXMin) dataXMin = v;
+      if (v > dataXMax) dataXMax = v;
+      if (v > 0) {
+        if (v < posDataXMin) posDataXMin = v;
+        if (v > posDataXMax) posDataXMax = v;
+      }
+    }
+  }
 
   let updatedXLim = xLim;
   if (xLim) {
-    const [xMin, xMax] = [xLim[0] ?? dataXMin, xLim[1] ?? dataXMax];
-    updatedXLim = [xMin, xMax];
+    const rawMin = xLim[0] ?? dataXMin;
+    const rawMax = xLim[1] ?? dataXMax;
+    updatedXLim = rawMin <= rawMax ? [rawMin, rawMax] : [rawMax, rawMin];
   }
+
+  const useLogBins =
+    logScaleX && Number.isFinite(posDataXMin) && posDataXMin > 0;
 
   const groups = {};
   if (colorField) {
@@ -246,32 +314,73 @@ function downsampleImpl(data, x, y, colorField, xLim, extraFields = []) {
       return;
     }
 
-    const gXMin = updatedXLim ? updatedXLim[0] : dataXMin;
-    const gXMax = updatedXLim ? updatedXLim[1] : dataXMax;
-
-    if (gXMin === gXMax) {
-      result.push(...groupData);
-      return;
-    }
-
-    const targetBinSize = (gXMax - gXMin) / nBins;
-    const binSize = 2 ** Math.ceil(Math.log2(targetBinSize));
-    if (!Number.isFinite(binSize) || binSize <= 0) {
-      result.push(...groupData);
-      return;
-    }
     const bins = new Map();
 
-    groupData.forEach((r) => {
-      const val = r[x];
-      if (val == null) return;
-      const binIdx = Math.min(
-        Math.floor((val - gXMin) / binSize),
-        nBins - 1,
-      );
-      if (!bins.has(binIdx)) bins.set(binIdx, []);
-      bins.get(binIdx).push(r);
-    });
+    if (useLogBins) {
+      let effXMin =
+        updatedXLim && isPositiveNumber(updatedXLim[0])
+          ? updatedXLim[0]
+          : posDataXMin;
+      let effXMax =
+        updatedXLim && isPositiveNumber(updatedXLim[1])
+          ? updatedXLim[1]
+          : posDataXMax;
+
+      if (effXMin >= effXMax) {
+        if (posDataXMin === posDataXMax) {
+          result.push(...groupData);
+          return;
+        }
+        effXMin = posDataXMin;
+        effXMax = posDataXMax;
+      }
+
+      const logMin = Math.log10(effXMin);
+      const logMax = Math.log10(effXMax);
+      const targetLogBinSize = (logMax - logMin) / nBins;
+      const logBinSize = 2 ** Math.ceil(Math.log2(targetLogBinSize));
+      if (!Number.isFinite(logBinSize) || logBinSize <= 0) {
+        result.push(...groupData);
+        return;
+      }
+
+      groupData.forEach((r) => {
+        const val = r[x];
+        if (!isPositiveNumber(val)) return;
+        const binIdx = Math.min(
+          Math.floor((Math.log10(val) - logMin) / logBinSize),
+          nBins - 1,
+        );
+        if (!bins.has(binIdx)) bins.set(binIdx, []);
+        bins.get(binIdx).push(r);
+      });
+    } else {
+      const gXMin = updatedXLim ? updatedXLim[0] : dataXMin;
+      const gXMax = updatedXLim ? updatedXLim[1] : dataXMax;
+
+      if (!Number.isFinite(gXMin) || !Number.isFinite(gXMax) || gXMin >= gXMax) {
+        result.push(...groupData);
+        return;
+      }
+
+      const targetBinSize = (gXMax - gXMin) / nBins;
+      const binSize = 2 ** Math.ceil(Math.log2(targetBinSize));
+      if (!Number.isFinite(binSize) || binSize <= 0) {
+        result.push(...groupData);
+        return;
+      }
+
+      groupData.forEach((r) => {
+        const val = r[x];
+        if (val == null) return;
+        const binIdx = Math.min(
+          Math.floor((val - gXMin) / binSize),
+          nBins - 1,
+        );
+        if (!bins.has(binIdx)) bins.set(binIdx, []);
+        bins.get(binIdx).push(r);
+      });
+    }
 
     bins.forEach((binData) => {
       if (binData.length === 0) return;
@@ -290,7 +399,15 @@ function downsampleImpl(data, x, y, colorField, xLim, extraFields = []) {
   return { data: result, xLim: updatedXLim };
 }
 
-export function downsample(data, x, y, colorField, xLim, extraFields = []) {
+export function downsample(
+  data,
+  x,
+  y,
+  colorField,
+  xLim,
+  extraFields = [],
+  logScaleX = false,
+) {
   if (!data || data.length === 0) return { data, xLim };
 
   const splitByDataType =
@@ -309,7 +426,15 @@ export function downsample(data, x, y, colorField, xLim, extraFields = []) {
     const merged = [];
     let mergedXLim = xLim;
     for (const chunk of chunks.values()) {
-      const out = downsampleImpl(chunk, x, y, colorField, xLim, extraFields);
+      const out = downsampleImpl(
+        chunk,
+        x,
+        y,
+        colorField,
+        xLim,
+        extraFields,
+        logScaleX,
+      );
       merged.push(...out.data);
       mergedXLim = out.xLim;
     }
@@ -317,7 +442,7 @@ export function downsample(data, x, y, colorField, xLim, extraFields = []) {
     return { data: merged, xLim: mergedXLim };
   }
 
-  return downsampleImpl(data, x, y, colorField, xLim, extraFields);
+  return downsampleImpl(data, x, y, colorField, xLim, extraFields, logScaleX);
 }
 
 export function groupMetricsByPrefix(metrics, plotOrder = []) {
