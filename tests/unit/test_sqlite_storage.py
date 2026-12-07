@@ -1,3 +1,4 @@
+import math
 import multiprocessing
 import os
 import platform
@@ -1117,3 +1118,281 @@ def test_at_time_window_keeps_rows_exactly_at_the_edges(temp_dir):
 
     assert [row["step"] for row in rows] == [1, 2, 3]
     assert [entry["step"] for entry in snapshot["loss"]] == [1, 2, 3]
+
+
+def test_import_from_parquet_omits_sparse_nulls_and_preserves_falsy_and_nested_values(
+    temp_dir, monkeypatch
+):
+    project = "proj_sparse_roundtrip"
+    audio_with_caption = {
+        "_type": "trackio.audio",
+        "file_path": "proj_sparse_roundtrip/run_a/0/a.wav",
+        "caption": "clip a",
+    }
+    audio_without_caption = {
+        "_type": "trackio.audio",
+        "file_path": "proj_sparse_roundtrip/run_b/0/b.wav",
+        "caption": None,
+    }
+
+    SQLiteStorage.bulk_log(
+        project,
+        "run_a",
+        [
+            {
+                "train/loss": 0.5,
+                "zero_int": 0,
+                "zero_float": 0.0,
+                "flag_false": False,
+                "empty_str": "",
+                "empty_list": [],
+                "nan_val": float("nan"),
+                "pos_inf": float("inf"),
+                "neg_inf": float("-inf"),
+                "audio/clip_a": audio_with_caption,
+            },
+            {"train/loss": 0.25},
+        ],
+        steps=[0, 1],
+        config={"dropout": 0.0, "use_ema": False, "tag": "", "lr": 1e-3},
+        run_id="rid_a",
+    )
+    SQLiteStorage.bulk_log(
+        project,
+        "run_b",
+        [
+            {"eval/loss": 0.1, "audio/clip_b": audio_without_caption},
+        ],
+        steps=[0],
+        config={"warmup_steps": 100, "lr": 3e-4},
+        run_id="rid_b",
+    )
+    SQLiteStorage.bulk_log_system(
+        project,
+        "run_a",
+        [{"gpu/0/util": 0.0, "gpu/0/temp": 65.0}],
+        run_id="rid_a",
+    )
+    SQLiteStorage.bulk_log_system(
+        project,
+        "run_b",
+        [{"cpu/0/util": 12.5}],
+        run_id="rid_b",
+    )
+
+    metrics_a_before = SQLiteStorage.get_all_metrics_for_run(project, run="run_a")
+    metrics_b_before = SQLiteStorage.get_all_metrics_for_run(project, run="run_b")
+    eval_loss_a_before = SQLiteStorage.get_metric_values(project, "run_a", "eval/loss")
+    eval_loss_b_before = SQLiteStorage.get_metric_values(project, "run_b", "eval/loss")
+    train_loss_a_before = SQLiteStorage.get_metric_values(
+        project, "run_a", "train/loss"
+    )
+    sys_metrics_a_before = SQLiteStorage.get_all_system_metrics_for_run(
+        project, run="run_a"
+    )
+    sys_metrics_b_before = SQLiteStorage.get_all_system_metrics_for_run(
+        project, run="run_b"
+    )
+    configs_before = SQLiteStorage.get_all_run_configs(project)
+
+    monkeypatch.setattr(SQLiteStorage, "_dataset_import_attempted", True)
+    SQLiteStorage.export_to_parquet()
+
+    db_path = SQLiteStorage.get_project_db_path(project)
+    os.unlink(db_path)
+
+    SQLiteStorage.import_from_parquet()
+
+    with sqlite3.connect(db_path) as conn:
+        for table, col in [
+            ("metrics", "metrics"),
+            ("system_metrics", "metrics"),
+            ("configs", "config"),
+        ]:
+            for (raw_blob,) in conn.execute(f"SELECT {col} FROM {table}"):
+                parsed = orjson.loads(raw_blob)
+                assert all(value is not None for value in parsed.values())
+
+    assert SQLiteStorage.get_all_metrics_for_run(project, run="run_a") == (
+        metrics_a_before
+    )
+    assert SQLiteStorage.get_all_metrics_for_run(project, run="run_b") == (
+        metrics_b_before
+    )
+    assert SQLiteStorage.get_metric_values(project, "run_a", "eval/loss") == (
+        eval_loss_a_before
+    )
+    assert SQLiteStorage.get_metric_values(project, "run_b", "eval/loss") == (
+        eval_loss_b_before
+    )
+    assert SQLiteStorage.get_metric_values(project, "run_a", "train/loss") == (
+        train_loss_a_before
+    )
+    assert SQLiteStorage.get_all_system_metrics_for_run(project, run="run_a") == (
+        sys_metrics_a_before
+    )
+    assert SQLiteStorage.get_all_system_metrics_for_run(project, run="run_b") == (
+        sys_metrics_b_before
+    )
+    assert SQLiteStorage.get_all_run_configs(project) == configs_before
+
+    logs_a = SQLiteStorage.get_logs(project, run="run_a")
+    assert len(logs_a) == 2
+    step0 = logs_a[0]
+    assert step0["zero_int"] == 0 and type(step0["zero_int"]) is int
+    assert step0["zero_float"] == 0.0 and type(step0["zero_float"]) is float
+    assert step0["flag_false"] is False
+    assert step0["empty_str"] == ""
+    assert step0["empty_list"] == []
+    assert math.isnan(step0["nan_val"])
+    assert step0["pos_inf"] == float("inf")
+    assert step0["neg_inf"] == float("-inf")
+    assert step0["audio/clip_a"] == audio_with_caption
+    assert "audio/clip_b" not in step0
+    assert "eval/loss" not in step0
+
+    step1 = logs_a[1]
+    assert step1["train/loss"] == 0.25
+    assert set(step1.keys()) == {"train/loss", "timestamp", "step"}
+
+    logs_b = SQLiteStorage.get_logs(project, run="run_b")
+    assert len(logs_b) == 1
+    assert logs_b[0]["audio/clip_b"] == audio_without_caption
+    assert "train/loss" not in logs_b[0]
+
+
+def test_import_from_parquet_sparse_wide_table_stays_compact(temp_dir, monkeypatch):
+    project = "proj_sparse_wide"
+    metrics_list = []
+    for step in range(120):
+        row: dict[str, object] = {"train/loss": 1.0 / (step + 1)}
+        if step < 60:
+            row[f"audio/clip_{step:02d}"] = {
+                "_type": "trackio.audio",
+                "file_path": f"proj_sparse_wide/run_wide/{step}/clip.wav",
+                "caption": f"clip {step}",
+            }
+        metrics_list.append(row)
+
+    SQLiteStorage.bulk_log(
+        project,
+        "run_wide",
+        metrics_list,
+        steps=list(range(120)),
+        run_id="rid_wide",
+    )
+
+    monkeypatch.setattr(SQLiteStorage, "_dataset_import_attempted", True)
+    SQLiteStorage.export_to_parquet()
+
+    db_path = SQLiteStorage.get_project_db_path(project)
+    os.unlink(db_path)
+
+    SQLiteStorage.import_from_parquet()
+
+    with sqlite3.connect(db_path) as conn:
+        scalar_only_rows = conn.execute(
+            "SELECT metrics FROM metrics WHERE step >= 60 ORDER BY step"
+        ).fetchall()
+        media_rows = conn.execute(
+            "SELECT step, metrics FROM metrics WHERE step < 60 ORDER BY step"
+        ).fetchall()
+
+    assert len(scalar_only_rows) == 60
+    for (raw_blob,) in scalar_only_rows:
+        parsed = orjson.loads(raw_blob)
+        assert list(parsed.keys()) == ["train/loss"]
+        assert len(raw_blob) < 64
+
+    assert len(media_rows) == 60
+    for step, raw_blob in media_rows:
+        parsed = orjson.loads(raw_blob)
+        assert set(parsed.keys()) == {"train/loss", f"audio/clip_{step:02d}"}
+
+
+def test_import_from_parquet_legacy_json_column_and_empty_table(temp_dir):
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    project = "proj_legacy_json"
+    parquet_path = Path(temp_dir) / f"{project}.parquet"
+    table = pa.Table.from_pylist(
+        [
+            {
+                "id": 1,
+                "run_id": "rid1",
+                "timestamp": "2026-01-01T00:00:00+00:00",
+                "run_name": "run1",
+                "step": 0,
+                "metrics": '{"loss": 0.5}',
+            },
+            {
+                "id": 2,
+                "run_id": "rid1",
+                "timestamp": "2026-01-01T00:00:01+00:00",
+                "run_name": "run1",
+                "step": 1,
+                "metrics": None,
+            },
+        ]
+    )
+    pq.write_table(table, parquet_path)
+
+    SQLiteStorage.import_from_parquet()
+
+    logs = SQLiteStorage.get_logs(project, run="run1")
+    assert len(logs) == 2
+    assert logs[0]["loss"] == 0.5
+    assert set(logs[1].keys()) == {"timestamp", "step"}
+
+    empty_table = pa.table(
+        {
+            "id": pa.array([], type=pa.int64()),
+            "run_id": pa.array([], type=pa.string()),
+            "timestamp": pa.array([], type=pa.string()),
+            "run_name": pa.array([], type=pa.string()),
+            "step": pa.array([], type=pa.int64()),
+            "loss": pa.array([], type=pa.float64()),
+        }
+    )
+    pq.write_table(empty_table, parquet_path)
+
+    SQLiteStorage.import_from_parquet()
+    assert SQLiteStorage.get_logs(project, run="run1") == []
+
+
+def test_rows_to_sql_table_rows_omits_none_values():
+    rows: list[dict[str, object]] = [
+        {
+            "id": 1,
+            "run_id": "r1",
+            "timestamp": "2026-01-01T00:00:00+00:00",
+            "run_name": "run1",
+            "step": 0,
+            "loss": 0.25,
+            "zero": 0,
+            "zero_f": 0.0,
+            "flag": False,
+            "empty": "",
+            "nan_metric": float("nan"),
+            "media": {"_type": "trackio.audio", "caption": None},
+            "absent_a": None,
+            "absent_b": None,
+        }
+    ]
+    sql_rows = SQLiteStorage._rows_to_sql_table_rows(
+        rows,
+        json_col="metrics",
+        structural_cols=["id", "run_id", "timestamp", "run_name", "step"],
+    )
+    assert len(sql_rows) == 1
+    parsed = orjson.loads(sql_rows[0]["metrics"])
+    assert "absent_a" not in parsed
+    assert "absent_b" not in parsed
+    assert parsed["loss"] == 0.25
+    assert parsed["zero"] == 0
+    assert parsed["zero_f"] == 0.0
+    assert parsed["flag"] is False
+    assert parsed["empty"] == ""
+    assert parsed["nan_metric"] == "NaN"
+    assert parsed["media"] == {"_type": "trackio.audio", "caption": None}
