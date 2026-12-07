@@ -1,10 +1,14 @@
 import atexit
+import copy
+import errno
 import hashlib
 import json as json_mod
 import os
 import shutil
 import sqlite3
+import stat
 import sys
+import tempfile
 import time
 import uuid
 from collections.abc import Callable, Generator, Sequence
@@ -140,6 +144,7 @@ def _configure_sqlite_pragmas(conn: sqlite3.Connection) -> None:
 
 
 _persistent_connections: dict[str, sqlite3.Connection] = {}
+_persistent_connection_file_ids: dict[str, tuple[int, int] | None] = {}
 _persistent_lock = Lock()
 _db_access_locks: dict[str, Lock] = {}
 
@@ -152,27 +157,220 @@ def _get_db_access_lock(db_path: Path) -> Lock:
         return _db_access_locks[key]
 
 
+def _sqlite_uri_for_path(db_path: Path, mode: str) -> str:
+    return f"{Path(os.path.abspath(db_path)).as_uri()}?mode={mode}"
+
+
+def _open_fds_for_path(db_path: Path) -> set[tuple[int, int, int]] | None:
+    """Return {(fd, st_dev, st_ino)} for currently open regular-file FDs whose OS
+    pathname matches db_path (or db_path + ' (deleted)' on Linux), if supported."""
+    is_proc = os.path.isdir("/proc/self/fd")
+    fd_dir = "/proc/self/fd" if is_proc else "/dev/fd"
+    if not os.path.isdir(fd_dir):
+        return None
+    if not is_proc and (fcntl is None or not hasattr(fcntl, "F_GETPATH")):
+        return None
+    try:
+        entries = os.listdir(fd_dir)
+    except OSError:
+        return None
+    target_paths = {
+        os.path.abspath(db_path),
+        os.path.realpath(db_path),
+    }
+    target_deleted = {f"{p} (deleted)" for p in target_paths}
+    matched: set[tuple[int, int, int]] = set()
+    for name in entries:
+        try:
+            fd = int(name)
+            st = os.fstat(fd)
+        except (ValueError, OSError):
+            continue
+        if not stat.S_ISREG(st.st_mode):
+            continue
+        try:
+            if is_proc:
+                fd_path = os.readlink(f"{fd_dir}/{fd}")
+            else:
+                assert fcntl is not None
+                raw = fcntl.fcntl(fd, fcntl.F_GETPATH, b"\x00" * 1024)
+                fd_path = raw.split(b"\x00", 1)[0].decode("utf-8", "surrogateescape")
+        except OSError:
+            continue
+        if fd_path in target_paths or fd_path in target_deleted:
+            matched.add((fd, st.st_dev, st.st_ino))
+    return matched
+
+
+_FSYNC_DIR_UNSUPPORTED_ERRNOS = frozenset(
+    {
+        errno.ENOSYS,
+        errno.EINVAL,
+        errno.EBADF,
+        errno.EROFS,
+        errno.EPERM,
+        errno.EACCES,
+    }
+)
+
+
+def _fsync_dir(dir_path: Path) -> None:
+    """Sync directory metadata after atomic file replacement on POSIX."""
+    if not hasattr(os, "O_RDONLY"):
+        return
+    flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)
+    try:
+        dir_fd = os.open(str(dir_path), flags)
+    except OSError as exc:
+        if exc.errno in _FSYNC_DIR_UNSUPPORTED_ERRNOS:
+            return
+        raise
+    try:
+        os.fsync(dir_fd)
+    except OSError as exc:
+        if exc.errno not in _FSYNC_DIR_UNSUPPORTED_ERRNOS:
+            raise
+    finally:
+        os.close(dir_fd)
+
+
 def _get_or_create_persistent_conn(
-    db_path: Path, timeout: float = 30.0
+    db_path: Path, timeout: float = 30.0, *, must_exist: bool = False
 ) -> sqlite3.Connection:
     key = str(db_path)
-    with _persistent_lock:
-        conn = _persistent_connections.get(key)
-        if conn is not None:
-            try:
-                conn.execute("SELECT 1")
-                return conn
-            except sqlite3.Error:
+    replaced_on_disk = False
+    try:
+        with _persistent_lock:
+            current_file_id = _db_file_identity(db_path)
+            conn = _persistent_connections.get(key)
+            if must_exist and current_file_id is None:
+                if conn is not None:
+                    replaced_on_disk = True
+                    try:
+                        conn.close()
+                    except sqlite3.Error:
+                        pass
+                    _persistent_connections.pop(key, None)
+                    _persistent_connection_file_ids.pop(key, None)
+                raise FileNotFoundError(str(db_path))
+            if conn is not None:
+                cached_file_id = _persistent_connection_file_ids.get(key)
+                if cached_file_id is None or cached_file_id != current_file_id:
+                    replaced_on_disk = True
+                    try:
+                        conn.close()
+                    except sqlite3.Error:
+                        pass
+                    _persistent_connections.pop(key, None)
+                    _persistent_connection_file_ids.pop(key, None)
+                else:
+                    try:
+                        conn.execute("SELECT 1")
+                        return conn
+                    except sqlite3.Error:
+                        try:
+                            conn.close()
+                        except sqlite3.Error:
+                            pass
+                        _persistent_connections.pop(key, None)
+                        _persistent_connection_file_ids.pop(key, None)
+
+            # Verify pathname identity before AND after sqlite3.connect, and on
+            # POSIX verify via path-filtered fstat of open FDs for db_path that:
+            # - no newly opened FD for db_path belongs to a mismatched inode
+            #   (catching ABA swaps even if another handle also opens the path), and
+            # - either a new FD opened file_id_after OR SQLite reused an existing
+            #   deferred-close FD already open to file_id_after.
+            # Never cache an unverified handle.
+            max_attempts = 5
+            for _attempt in range(max_attempts):
+                file_id_before = _db_file_identity(db_path)
+                if must_exist and file_id_before is None:
+                    raise FileNotFoundError(str(db_path))
+                before_fds = _open_fds_for_path(db_path)
+                if must_exist:
+                    try:
+                        conn = sqlite3.connect(
+                            _sqlite_uri_for_path(db_path, "rw"),
+                            timeout=timeout,
+                            check_same_thread=False,
+                            uri=True,
+                        )
+                    except sqlite3.OperationalError:
+                        if not db_path.exists():
+                            raise FileNotFoundError(str(db_path)) from None
+                        raise
+                else:
+                    conn = sqlite3.connect(
+                        str(db_path), timeout=timeout, check_same_thread=False
+                    )
+                try:
+                    _configure_sqlite_pragmas(conn)
+                    conn.execute("SELECT 1")
+                    file_id_after = _db_file_identity(db_path)
+                    after_fds = (
+                        _open_fds_for_path(db_path) if before_fds is not None else None
+                    )
+                except BaseException:
+                    try:
+                        conn.close()
+                    except sqlite3.Error:
+                        pass
+                    raise
+                identities_match = (
+                    file_id_before is not None and file_id_before == file_id_after
+                )
+                if before_fds is not None and after_fds is not None:
+                    new_fd_identities = {
+                        (dev, ino) for (_fd, dev, ino) in (after_fds - before_fds)
+                    }
+                    existing_fd_identities = {
+                        (dev, ino) for (_fd, dev, ino) in before_fds
+                    }
+                    no_mismatched_new_fd = all(
+                        ident == file_id_after for ident in new_fd_identities
+                    )
+                    has_verified_fd = file_id_after is not None and (
+                        file_id_after in new_fd_identities
+                        or (
+                            not new_fd_identities
+                            and file_id_after in existing_fd_identities
+                        )
+                    )
+                    fd_verified = no_mismatched_new_fd and has_verified_fd
+                else:
+                    fd_verified = True
+                if identities_match and fd_verified:
+                    _persistent_connections[key] = conn
+                    _persistent_connection_file_ids[key] = file_id_after
+                    return conn
                 try:
                     conn.close()
                 except sqlite3.Error:
                     pass
-                _persistent_connections.pop(key, None)
-        conn = sqlite3.connect(str(db_path), timeout=timeout, check_same_thread=False)
-        _configure_sqlite_pragmas(conn)
-        conn.execute("SELECT 1")
-        _persistent_connections[key] = conn
-        return conn
+                if must_exist and file_id_after is None:
+                    replaced_on_disk = True
+                    raise FileNotFoundError(str(db_path))
+                if file_id_before is not None:
+                    replaced_on_disk = True
+            raise sqlite3.OperationalError(
+                f"Could not verify stable file identity for {db_path} due to concurrent replacement"
+            )
+    finally:
+        if replaced_on_disk:
+            _invalidate_db_caches(db_path)
+
+
+def _close_persistent_connection(db_path: Path) -> None:
+    key = str(db_path)
+    with _persistent_lock:
+        conn = _persistent_connections.pop(key, None)
+        _persistent_connection_file_ids.pop(key, None)
+    if conn is not None:
+        try:
+            conn.close()
+        except sqlite3.Error:
+            pass
 
 
 def _close_all_persistent_connections() -> None:
@@ -183,6 +381,7 @@ def _close_all_persistent_connections() -> None:
             except sqlite3.Error:
                 pass
         _persistent_connections.clear()
+        _persistent_connection_file_ids.clear()
 
 
 atexit.register(_close_all_persistent_connections)
@@ -247,21 +446,61 @@ class ProcessLock:
             self.lockfile.close()
 
 
+_RUN_REVISIONS_TABLE = "run_revisions"
+_RUN_REVISIONS_META_TABLE = "run_revisions_meta"
+_RUN_REVISIONS_TRIGGERS = (
+    "trg_metrics_run_rev_insert",
+    "trg_metrics_run_rev_delete",
+    "trg_metrics_run_rev_update",
+    "trg_metrics_run_rev_update_new",
+    "trg_metrics_run_rev_before_insert_log_id",
+    "trg_metrics_run_rev_before_insert_id",
+    "trg_metrics_run_rev_before_update",
+)
+_RUN_REVISIONS_REQUIRED_OBJECTS = frozenset(
+    {
+        ("table", _RUN_REVISIONS_TABLE),
+        ("table", _RUN_REVISIONS_META_TABLE),
+        *(("trigger", name) for name in _RUN_REVISIONS_TRIGGERS),
+    }
+)
+
+_LOGS_READ_CACHE_TOKEN = tuple[int, tuple[int, int], str, int, str]
+_LOGS_READ_CACHE_KEY = tuple[str, str, int | None, bool]
 _LOGS_READ_CACHE: dict[
-    tuple[Any, ...], tuple[tuple[int, int], list[dict[str, Any]]]
+    _LOGS_READ_CACHE_KEY, tuple[_LOGS_READ_CACHE_TOKEN, list[dict[str, Any]]]
 ] = {}
 _LOGS_READ_CACHE_LOCK = Lock()
 _DB_WRITE_GENERATIONS: dict[str, int] = {}
+_DB_INSTANCE_EPOCHS: dict[str, int] = {}
 _LOGS_READ_CACHE_MAX_KEYS = 512
 _LOGS_READ_CACHE_MAX_ROWS_PER_ENTRY = 4000
 _METRIC_BUDGET_REFINEMENT_PASSES = 4
+_METRIC_FETCH_BATCH_SIZE = 1024
+
+
+def _logs_read_cache_enabled() -> bool:
+    v = os.environ.get("TRACKIO_DISABLE_LOGS_CACHE", "").strip().lower()
+    return v not in ("1", "true", "yes")
 
 
 def _spaces_logs_read_cache_enabled() -> bool:
     if not on_spaces():
         return False
-    v = os.environ.get("TRACKIO_DISABLE_LOGS_CACHE", "").strip().lower()
-    return v not in ("1", "true", "yes")
+    return _logs_read_cache_enabled()
+
+
+def _db_file_identity(db_path: Path) -> tuple[int, int] | None:
+    try:
+        st = db_path.stat()
+        return (st.st_dev, st.st_ino)
+    except OSError:
+        return None
+
+
+def _get_db_instance_epoch(db_key: str) -> int:
+    with _LOGS_READ_CACHE_LOCK:
+        return _DB_INSTANCE_EPOCHS.get(db_key, 0)
 
 
 def _sqlite_db_invalidation_mtime_ns(db_path: Path) -> int | None:
@@ -284,39 +523,130 @@ def _bump_db_write_generation(db_path: Path) -> None:
         _DB_WRITE_GENERATIONS[key] = _DB_WRITE_GENERATIONS.get(key, 0) + 1
 
 
-def _logs_read_cache_token(db_path: Path) -> tuple[int, int] | None:
+def _invalidate_db_caches(db_path: Path, *, project: str | None = None) -> None:
+    db_key = str(db_path)
+    with _LOGS_READ_CACHE_LOCK:
+        _DB_INSTANCE_EPOCHS[db_key] = _DB_INSTANCE_EPOCHS.get(db_key, 0) + 1
+        _DB_WRITE_GENERATIONS[db_key] = _DB_WRITE_GENERATIONS.get(db_key, 0) + 1
+        stale_log_keys = [k for k in _LOGS_READ_CACHE if k[0] == db_key]
+        for k in stale_log_keys:
+            del _LOGS_READ_CACHE[k]
+        if project is not None:
+            canonical = canonical_project_name(project)
+            stale_sys_keys = [
+                k
+                for k in _SYSTEM_LOGS_READ_CACHE
+                if len(k) > 1 and canonical_project_name(str(k[1])) == canonical
+            ]
+            for k in stale_sys_keys:
+                del _SYSTEM_LOGS_READ_CACHE[k]
+        else:
+            _SYSTEM_LOGS_READ_CACHE.clear()
+
+
+def _logs_read_cache_token(
+    db_path: Path,
+) -> tuple[int, tuple[int, int], int] | None:
     mtime_ns = _sqlite_db_invalidation_mtime_ns(db_path)
-    if mtime_ns is None:
+    file_id = _db_file_identity(db_path)
+    if mtime_ns is None or file_id is None:
         return None
     with _LOGS_READ_CACHE_LOCK:
-        return mtime_ns, _DB_WRITE_GENERATIONS.get(str(db_path), 0)
+        return mtime_ns, file_id, _DB_WRITE_GENERATIONS.get(str(db_path), 0)
 
 
 def _logs_read_cache_key(
-    project: str,
-    run: str | None,
-    run_id: str | None,
+    db_path: Path,
+    run_id: str,
     max_points: int | None,
     *,
     scalar_only: bool = False,
-) -> tuple[Any, ...]:
+) -> _LOGS_READ_CACHE_KEY:
+    normalized_max_points = (
+        max_points if (max_points is not None and max_points >= 1) else None
+    )
     return (
-        project,
-        run or "",
-        run_id or "",
-        max_points if max_points is not None else -1,
+        str(db_path),
+        run_id,
+        normalized_max_points,
         bool(scalar_only),
     )
 
 
+def _clone_nested_value(root: Any) -> Any:
+    """Iteratively deep-clone nested dict/list structures without recursion limits."""
+    _dict = dict
+    _list = list
+    root_type = type(root)
+    if root_type is _dict:
+        cloned_root: Any = {}
+        stack: list[tuple[Any, Any]] = [(root, cloned_root)]
+    elif root_type is _list:
+        cloned_root = [None] * len(root)
+        stack = [(root, cloned_root)]
+    else:
+        return copy.deepcopy(root)
+
+    while stack:
+        src, dst = stack.pop()
+        if type(src) is _dict:
+            for key, value in src.items():
+                tv = type(value)
+                if tv is _dict:
+                    child: Any = {}
+                    dst[key] = child
+                    stack.append((value, child))
+                elif tv is _list:
+                    child = [None] * len(value)
+                    dst[key] = child
+                    stack.append((value, child))
+                else:
+                    dst[key] = value
+        else:
+            for idx, value in enumerate(src):
+                tv = type(value)
+                if tv is _dict:
+                    child = {}
+                    dst[idx] = child
+                    stack.append((value, child))
+                elif tv is _list:
+                    child = [None] * len(value)
+                    dst[idx] = child
+                    stack.append((value, child))
+                else:
+                    dst[idx] = value
+    return cloned_root
+
+
+def _clone_log_rows(logs: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Clone cached log rows so callers cannot mutate cached nested structures."""
+    _dict = dict
+    _list = list
+    cloned: list[dict[str, Any]] = []
+    for row in logs:
+        has_nested = False
+        for value in row.values():
+            tv = type(value)
+            if tv is _dict or tv is _list:
+                has_nested = True
+                break
+        if not has_nested:
+            cloned.append({**row})
+        else:
+            cloned.append(
+                {
+                    key: _clone_nested_value(value)
+                    if (type(value) is _dict or type(value) is _list)
+                    else value
+                    for key, value in row.items()
+                }
+            )
+    return cloned
+
+
 def _logs_read_cache_get(
-    db_path: Path, key: tuple[Any, ...]
+    key: _LOGS_READ_CACHE_KEY, token: _LOGS_READ_CACHE_TOKEN
 ) -> list[dict[str, Any]] | None:
-    if not _spaces_logs_read_cache_enabled():
-        return None
-    token = _logs_read_cache_token(db_path)
-    if token is None:
-        return None
     with _LOGS_READ_CACHE_LOCK:
         item = _LOGS_READ_CACHE.get(key)
         if item is None:
@@ -325,28 +655,129 @@ def _logs_read_cache_get(
         if cached_token != token:
             del _LOGS_READ_CACHE[key]
             return None
-    return [{**d} for d in logs]
+        # Refresh recency for LRU eviction.
+        del _LOGS_READ_CACHE[key]
+        _LOGS_READ_CACHE[key] = item
+    return _clone_log_rows(logs)
 
 
 def _logs_read_cache_put(
-    db_path: Path, key: tuple[Any, ...], logs: list[dict[str, Any]]
+    db_path: Path,
+    key: _LOGS_READ_CACHE_KEY,
+    token: _LOGS_READ_CACHE_TOKEN,
+    logs: list[dict[str, Any]],
 ) -> None:
-    if not _spaces_logs_read_cache_enabled():
-        return
     if len(logs) > _LOGS_READ_CACHE_MAX_ROWS_PER_ENTRY:
         return
-    token = _logs_read_cache_token(db_path)
-    if token is None:
+    if _db_file_identity(db_path) != token[1]:
         return
-    snapshot = [{**d} for d in logs]
+    snapshot = _clone_log_rows(logs)
+    db_key = str(db_path)
     with _LOGS_READ_CACHE_LOCK:
+        if _DB_INSTANCE_EPOCHS.get(db_key, 0) != token[0]:
+            return
+        if key in _LOGS_READ_CACHE:
+            del _LOGS_READ_CACHE[key]
         while len(_LOGS_READ_CACHE) >= _LOGS_READ_CACHE_MAX_KEYS:
             _LOGS_READ_CACHE.pop(next(iter(_LOGS_READ_CACHE)))
         _LOGS_READ_CACHE[key] = (token, snapshot)
 
 
+@contextmanager
+def _read_snapshot(conn: sqlite3.Connection) -> Generator[None, None, None]:
+    started = not conn.in_transaction
+    if started:
+        conn.execute("BEGIN")
+    try:
+        yield
+    finally:
+        if started and conn.in_transaction:
+            conn.rollback()
+
+
+class _StreamingMetricGroup:
+    """Provisional power-of-2 stride sampler for a single metric signature group."""
+
+    __slots__ = (
+        "count",
+        "stride",
+        "stride_mask",
+        "retained",
+        "last_idx",
+        "last_ts",
+        "last_step",
+        "last_metrics",
+        "max_points",
+    )
+
+    def __init__(self, max_points: int) -> None:
+        self.count = 0
+        self.stride = 1
+        self.stride_mask = 0
+        self.retained: list[tuple[int, Any, Any, dict[str, Any]]] = []
+        self.last_idx = 0
+        self.last_ts: Any = None
+        self.last_step: Any = None
+        self.last_metrics: dict[str, Any] = {}
+        self.max_points = max_points
+
+    def add(
+        self,
+        row_index: int,
+        timestamp: Any,
+        step: Any,
+        metrics_dict: dict[str, Any],
+    ) -> None:
+        idx = self.count
+        self.last_idx = row_index
+        self.last_ts = timestamp
+        self.last_step = step
+        self.last_metrics = metrics_dict
+        if self.max_points >= 2:
+            if (idx & self.stride_mask) == 0:
+                self.retained.append((row_index, timestamp, step, metrics_dict))
+            new_count = idx + 1
+            self.count = new_count
+            if new_count > self.max_points:
+                anchored = new_count - 1
+                stride = self.stride
+                if (anchored + stride - 1) // stride > self.max_points - 1:
+                    while (anchored + stride - 1) // stride > self.max_points - 1:
+                        stride *= 2
+                        self.retained = self.retained[::2]
+                    self.stride = stride
+                    self.stride_mask = stride - 1
+        else:
+            self.count = idx + 1
+
+    def select(self, budget: int) -> list[tuple[int, Any, Any, dict[str, Any]]]:
+        count = self.count
+        if budget < 1 or count == 0:
+            return []
+        last = (self.last_idx, self.last_ts, self.last_step, self.last_metrics)
+        if budget == 1:
+            return [last]
+        if count <= budget:
+            return self.retained
+
+        target_stride = 1
+        anchored = count - 1
+        while (anchored + target_stride - 1) // target_stride > budget - 1:
+            target_stride *= 2
+
+        step = target_stride // self.stride
+        limit = (
+            len(self.retained) - 1
+            if (anchored & self.stride_mask) == 0
+            else len(self.retained)
+        )
+        sampled = self.retained[0:limit:step]
+        sampled.append(last)
+        return sampled
+
+
 _SYSTEM_LOGS_READ_CACHE: dict[
-    tuple[Any, ...], tuple[tuple[int, int], list[dict[str, Any]]]
+    tuple[Any, ...], tuple[tuple[int, tuple[int, int], int], list[dict[str, Any]]]
 ] = {}
 
 
@@ -385,7 +816,11 @@ def _system_logs_read_cache_get(
 
 
 def _system_logs_read_cache_put(
-    db_path: Path, key: tuple[Any, ...], logs: list[dict[str, Any]]
+    db_path: Path,
+    key: tuple[Any, ...],
+    logs: list[dict[str, Any]],
+    *,
+    expected_token: tuple[int, tuple[int, int], int] | None = None,
 ) -> None:
     if not _spaces_logs_read_cache_enabled():
         return
@@ -394,8 +829,19 @@ def _system_logs_read_cache_put(
     token = _logs_read_cache_token(db_path)
     if token is None:
         return
+    if expected_token is not None and token != expected_token:
+        return
     snapshot = [{**d} for d in logs]
+    db_key = str(db_path)
     with _LOGS_READ_CACHE_LOCK:
+        if expected_token is not None:
+            current_token = (
+                _sqlite_db_invalidation_mtime_ns(db_path),
+                _db_file_identity(db_path),
+                _DB_WRITE_GENERATIONS.get(db_key, 0),
+            )
+            if current_token != expected_token:
+                return
         while len(_SYSTEM_LOGS_READ_CACHE) >= _LOGS_READ_CACHE_MAX_KEYS:
             _SYSTEM_LOGS_READ_CACHE.pop(next(iter(_SYSTEM_LOGS_READ_CACHE)))
         _SYSTEM_LOGS_READ_CACHE[key] = (token, snapshot)
@@ -610,6 +1056,8 @@ class SQLiteStorage:
         timeout: float = 30.0,
         configure_pragmas: bool = True,
         row_factory=sqlite3.Row,
+        must_exist: bool = False,
+        read_only: bool = False,
     ) -> Generator[sqlite3.Connection, None, None]:
         if on_spaces():
             # On Spaces, all callers share a single persistent connection
@@ -619,7 +1067,9 @@ class SQLiteStorage:
             access_lock = _get_db_access_lock(db_path)
             access_lock.acquire()
             try:
-                conn = _get_or_create_persistent_conn(db_path, timeout=timeout)
+                conn = _get_or_create_persistent_conn(
+                    db_path, timeout=timeout, must_exist=must_exist
+                )
                 conn.row_factory = row_factory
                 changes_before = conn.total_changes
                 try:
@@ -631,9 +1081,32 @@ class SQLiteStorage:
             finally:
                 access_lock.release()
         else:
-            conn = sqlite3.connect(str(db_path), timeout=timeout)
+            if must_exist and not db_path.exists():
+                raise FileNotFoundError(str(db_path))
+            if must_exist:
+                opened_read_only = False
+                try:
+                    conn = sqlite3.connect(
+                        _sqlite_uri_for_path(db_path, "rw"),
+                        timeout=timeout,
+                        uri=True,
+                    )
+                except sqlite3.OperationalError:
+                    if not db_path.exists():
+                        raise FileNotFoundError(str(db_path)) from None
+                    if not read_only:
+                        raise
+                    conn = sqlite3.connect(
+                        _sqlite_uri_for_path(db_path, "ro"),
+                        timeout=timeout,
+                        uri=True,
+                    )
+                    opened_read_only = True
+            else:
+                opened_read_only = False
+                conn = sqlite3.connect(str(db_path), timeout=timeout)
             try:
-                if configure_pragmas:
+                if configure_pragmas and not read_only and not opened_read_only:
                     _configure_sqlite_pragmas(conn)
                 if row_factory is not None:
                     conn.row_factory = row_factory
@@ -1028,9 +1501,386 @@ class SQLiteStorage:
                         """CREATE INDEX IF NOT EXISTS idx_metrics_run_record
                         ON metrics(run_id, run_name, timestamp)"""
                     )
+                    SQLiteStorage._ensure_run_revisions_schema(cursor)
 
                 conn.commit()
         return db_path
+
+    @staticmethod
+    def _ensure_run_revisions_schema(cursor: sqlite3.Cursor) -> None:
+        cursor.execute(
+            """
+            CREATE TABLE IF NOT EXISTS run_revisions (
+                run_id TEXT PRIMARY KEY,
+                rev INTEGER NOT NULL DEFAULT 0,
+                rev_token TEXT NOT NULL DEFAULT ''
+            )
+            """
+        )
+        try:
+            cursor.execute(
+                "ALTER TABLE run_revisions ADD COLUMN rev_token TEXT NOT NULL DEFAULT ''"
+            )
+        except sqlite3.OperationalError:
+            pass
+        cursor.execute(
+            "UPDATE run_revisions SET rev_token = hex(randomblob(16)) "
+            "WHERE rev_token = ''"
+        )
+        placeholders = ",".join("?" for _ in _RUN_REVISIONS_TRIGGERS)
+        stale_triggers = [
+            row[0]
+            for row in cursor.execute(
+                f"SELECT name, sql FROM sqlite_master "
+                f"WHERE type = 'trigger' AND tbl_name = 'metrics' "
+                f"AND name IN ({placeholders})",
+                _RUN_REVISIONS_TRIGGERS,
+            ).fetchall()
+            if not row[1] or "rev_token" not in row[1]
+        ]
+        for trigger_name in stale_triggers:
+            cursor.execute(f"DROP TRIGGER IF EXISTS {trigger_name}")
+        cursor.execute(
+            """
+            CREATE TABLE IF NOT EXISTS run_revisions_meta (
+                id INTEGER PRIMARY KEY CHECK (id = 1),
+                instance_id TEXT NOT NULL
+            )
+            """
+        )
+        cursor.execute(
+            "INSERT OR IGNORE INTO run_revisions_meta (id, instance_id) VALUES (1, ?)",
+            (uuid.uuid4().hex,),
+        )
+        cursor.execute(
+            """
+            CREATE TRIGGER IF NOT EXISTS trg_metrics_run_rev_insert
+            AFTER INSERT ON metrics
+            BEGIN
+                INSERT INTO run_revisions(run_id, rev, rev_token)
+                VALUES (NEW.run_id, 1, hex(randomblob(16)))
+                ON CONFLICT(run_id) DO UPDATE SET
+                    rev = rev + 1,
+                    rev_token = hex(randomblob(16));
+            END
+            """
+        )
+        cursor.execute(
+            """
+            CREATE TRIGGER IF NOT EXISTS trg_metrics_run_rev_delete
+            AFTER DELETE ON metrics
+            BEGIN
+                INSERT INTO run_revisions(run_id, rev, rev_token)
+                VALUES (OLD.run_id, 1, hex(randomblob(16)))
+                ON CONFLICT(run_id) DO UPDATE SET
+                    rev = rev + 1,
+                    rev_token = hex(randomblob(16));
+            END
+            """
+        )
+        cursor.execute(
+            """
+            CREATE TRIGGER IF NOT EXISTS trg_metrics_run_rev_update
+            AFTER UPDATE ON metrics
+            BEGIN
+                INSERT INTO run_revisions(run_id, rev, rev_token)
+                VALUES (OLD.run_id, 1, hex(randomblob(16)))
+                ON CONFLICT(run_id) DO UPDATE SET
+                    rev = rev + 1,
+                    rev_token = hex(randomblob(16));
+            END
+            """
+        )
+        cursor.execute(
+            """
+            CREATE TRIGGER IF NOT EXISTS trg_metrics_run_rev_update_new
+            AFTER UPDATE ON metrics
+            WHEN NEW.run_id IS NOT OLD.run_id
+            BEGIN
+                INSERT INTO run_revisions(run_id, rev, rev_token)
+                VALUES (NEW.run_id, 1, hex(randomblob(16)))
+                ON CONFLICT(run_id) DO UPDATE SET
+                    rev = rev + 1,
+                    rev_token = hex(randomblob(16));
+            END
+            """
+        )
+        # Handle INSERT/UPDATE OR REPLACE conflict deletions even when
+        # PRAGMA recursive_triggers = OFF (where AFTER DELETE does not fire).
+        # Note: a cross-run duplicate log_id under INSERT OR IGNORE also bumps
+        # the existing run's revision (conservative extra cache miss, never stale).
+        cursor.execute(
+            """
+            CREATE TRIGGER IF NOT EXISTS trg_metrics_run_rev_before_insert_log_id
+            BEFORE INSERT ON metrics
+            WHEN NEW.log_id IS NOT NULL
+            BEGIN
+                INSERT INTO run_revisions(run_id, rev, rev_token)
+                SELECT run_id, 1, hex(randomblob(16)) FROM metrics
+                WHERE log_id = NEW.log_id AND run_id IS NOT NEW.run_id
+                ON CONFLICT(run_id) DO UPDATE SET
+                    rev = rev + 1,
+                    rev_token = hex(randomblob(16));
+            END
+            """
+        )
+        cursor.execute(
+            """
+            CREATE TRIGGER IF NOT EXISTS trg_metrics_run_rev_before_insert_id
+            BEFORE INSERT ON metrics
+            WHEN NEW.id IS NOT NULL
+            BEGIN
+                INSERT INTO run_revisions(run_id, rev, rev_token)
+                SELECT run_id, 1, hex(randomblob(16)) FROM metrics
+                WHERE id = NEW.id AND run_id IS NOT NEW.run_id
+                ON CONFLICT(run_id) DO UPDATE SET
+                    rev = rev + 1,
+                    rev_token = hex(randomblob(16));
+            END
+            """
+        )
+        cursor.execute(
+            """
+            CREATE TRIGGER IF NOT EXISTS trg_metrics_run_rev_before_update
+            BEFORE UPDATE ON metrics
+            WHEN NEW.log_id IS NOT NULL OR NEW.id IS NOT OLD.id
+            BEGIN
+                INSERT INTO run_revisions(run_id, rev, rev_token)
+                SELECT run_id, 1, hex(randomblob(16)) FROM metrics
+                WHERE (
+                    (NEW.log_id IS NOT NULL AND log_id = NEW.log_id)
+                    OR (NEW.id IS NOT OLD.id AND id = NEW.id)
+                )
+                  AND id != OLD.id
+                  AND run_id IS NOT OLD.run_id
+                  AND run_id IS NOT NEW.run_id
+                ON CONFLICT(run_id) DO UPDATE SET
+                    rev = rev + 1,
+                    rev_token = hex(randomblob(16));
+            END
+            """
+        )
+
+    @staticmethod
+    def _has_run_revisions_schema(conn: sqlite3.Connection) -> bool:
+        placeholders = ",".join("?" for _ in _RUN_REVISIONS_TRIGGERS)
+        rows = conn.execute(
+            f"""
+            SELECT type, name FROM sqlite_master
+            WHERE (type = 'table' AND name IN (?, ?))
+               OR (type = 'trigger' AND tbl_name = 'metrics' AND name IN ({placeholders}))
+            """,
+            (_RUN_REVISIONS_TABLE, _RUN_REVISIONS_META_TABLE, *_RUN_REVISIONS_TRIGGERS),
+        ).fetchall()
+        found = {(row[0], row[1]) for row in rows}
+        if not _RUN_REVISIONS_REQUIRED_OBJECTS.issubset(found):
+            return False
+        rev_cols = SQLiteStorage._table_columns(conn, _RUN_REVISIONS_TABLE)
+        return {"run_id", "rev", "rev_token"}.issubset(rev_cols)
+
+    @staticmethod
+    def _cleanup_db_sidecars(db_path: Path, *, ignore_errors: bool = True) -> None:
+        """Remove leftover -wal/-shm/-journal files for a DB basename."""
+        for suffix in ("-wal", "-shm", "-journal"):
+            sidecar = Path(str(db_path) + suffix)
+            try:
+                sidecar.unlink(missing_ok=True)
+            except OSError:
+                if not ignore_errors:
+                    raise
+
+    @staticmethod
+    def _prepare_replacement_staging_db(tmp_path: Path) -> int:
+        """Validate staged upload is a non-empty healthy SQLite DB, normalize
+        journal mode, and rotate any run_revisions_meta instance_id so caches
+        always invalidate."""
+        file_size = tmp_path.stat().st_size
+        if file_size < 100:
+            raise ValueError(
+                f"Uploaded file is not a valid SQLite database (size={file_size} bytes)"
+            )
+        with open(tmp_path, "rb") as fh:
+            header = fh.read(16)
+        if header != b"SQLite format 3\x00":
+            raise ValueError(
+                "Uploaded file is not a valid SQLite database (invalid header)"
+            )
+        conn = sqlite3.connect(str(tmp_path), timeout=30.0)
+        try:
+            try:
+                check_row = conn.execute("PRAGMA quick_check(1)").fetchone()
+            except sqlite3.DatabaseError as exc:
+                raise ValueError(
+                    f"Uploaded file is not a valid SQLite database: {exc}"
+                ) from exc
+            if not check_row or str(check_row[0]).lower() != "ok":
+                raise ValueError(
+                    f"Uploaded SQLite database failed quick_check: {check_row!r}"
+                )
+            conn.execute("PRAGMA journal_mode = DELETE").fetchall()
+            has_meta = (
+                conn.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?",
+                    (_RUN_REVISIONS_META_TABLE,),
+                ).fetchone()
+                is not None
+            )
+            if has_meta:
+                conn.execute(
+                    f"INSERT INTO {_RUN_REVISIONS_META_TABLE} (id, instance_id) "
+                    "VALUES (1, ?) "
+                    "ON CONFLICT(id) DO UPDATE SET instance_id = excluded.instance_id",
+                    (uuid.uuid4().hex,),
+                )
+                conn.commit()
+            page_size_row = conn.execute("PRAGMA page_size").fetchone()
+            page_size = int(page_size_row[0]) if page_size_row else 4096
+        finally:
+            conn.close()
+        SQLiteStorage._cleanup_db_sidecars(tmp_path)
+        with open(tmp_path, "rb+") as fh:
+            os.fsync(fh.fileno())
+        return page_size
+
+    @staticmethod
+    def _backup_with_deadline(
+        src_conn: sqlite3.Connection,
+        dest_conn: sqlite3.Connection,
+        *,
+        timeout: float = 30.0,
+    ) -> None:
+        """Run SQLite online backup with a bounded busy-retry deadline."""
+        deadline = time.monotonic() + timeout
+        done_status = getattr(sqlite3, "SQLITE_DONE", 101)
+
+        def _backup_progress(status: int, _remaining: int, _total: int) -> None:
+            if status == done_status:
+                return
+            if time.monotonic() > deadline:
+                raise sqlite3.OperationalError("database is locked")
+
+        src_conn.backup(
+            dest_conn,
+            pages=256,
+            sleep=0.05,
+            progress=_backup_progress,
+        )
+
+    @staticmethod
+    def replace_project_db(
+        project: str, source_path: str | Path, *, timeout: float = 30.0
+    ) -> Path:
+        """Atomically replace a project's SQLite database file and invalidate caches.
+
+        Validates the uploaded file before touching the destination. When a
+        healthy destination DB already exists, uses SQLite's online backup API
+        with a bounded deadline so replacement participates in SQLite's own
+        locking and WAL/rollback-journal protocol (never exposing a new .db file
+        beside an old journal or WAL, and never blocking past `timeout`).
+        When creating a new DB or repairing a corrupted non-SQLite destination,
+        atomically renames the synced staging file and fsyncs the parent directory.
+        """
+        db_path = SQLiteStorage.get_project_db_path(project)
+        db_path.parent.mkdir(parents=True, exist_ok=True)
+        with SQLiteStorage._get_process_lock(project):
+            with _get_db_access_lock(db_path):
+                _close_persistent_connection(db_path)
+                tmp_fd, tmp_name = tempfile.mkstemp(
+                    prefix=f".{db_path.name}.", suffix=".tmp", dir=db_path.parent
+                )
+                tmp_path = Path(tmp_name)
+                try:
+                    with os.fdopen(tmp_fd, "wb") as dst, open(source_path, "rb") as src:
+                        shutil.copyfileobj(src, dst)
+                        dst.flush()
+                        os.fsync(dst.fileno())
+                    src_page_size = SQLiteStorage._prepare_replacement_staging_db(
+                        tmp_path
+                    )
+
+                    if db_path.exists():
+                        src_conn = sqlite3.connect(
+                            _sqlite_uri_for_path(tmp_path, "ro"),
+                            timeout=timeout,
+                            uri=True,
+                        )
+                        try:
+                            dest_conn = sqlite3.connect(str(db_path), timeout=timeout)
+                            dest_corrupt = False
+                            try:
+                                try:
+                                    dest_conn.execute(
+                                        "SELECT 1 FROM sqlite_master LIMIT 1"
+                                    ).fetchall()
+                                except sqlite3.OperationalError:
+                                    raise
+                                except sqlite3.DatabaseError:
+                                    dest_corrupt = True
+                                if not dest_corrupt:
+                                    dest_conn.execute("PRAGMA synchronous = FULL")
+                                    mode_row = dest_conn.execute(
+                                        "PRAGMA journal_mode"
+                                    ).fetchone()
+                                    dest_mode = (
+                                        str(mode_row[0]).lower() if mode_row else ""
+                                    )
+                                    ps_row = dest_conn.execute(
+                                        "PRAGMA page_size"
+                                    ).fetchone()
+                                    dest_page_size = int(ps_row[0]) if ps_row else 4096
+                                    if (
+                                        dest_mode == "wal"
+                                        and dest_page_size != src_page_size
+                                    ):
+                                        dest_conn.execute(
+                                            "PRAGMA journal_mode = DELETE"
+                                        ).fetchall()
+                                    SQLiteStorage._backup_with_deadline(
+                                        src_conn, dest_conn, timeout=timeout
+                                    )
+                                    if dest_mode == "wal":
+                                        try:
+                                            dest_conn.execute(
+                                                "PRAGMA wal_checkpoint(TRUNCATE)"
+                                            ).fetchall()
+                                        except sqlite3.OperationalError:
+                                            pass
+                            finally:
+                                dest_conn.close()
+                        finally:
+                            src_conn.close()
+
+                        if dest_corrupt:
+                            SQLiteStorage._cleanup_db_sidecars(
+                                db_path, ignore_errors=False
+                            )
+                            os.replace(tmp_path, db_path)
+                            _fsync_dir(db_path.parent)
+                        else:
+                            tmp_path.unlink(missing_ok=True)
+                    else:
+                        SQLiteStorage._cleanup_db_sidecars(db_path, ignore_errors=False)
+                        os.replace(tmp_path, db_path)
+                        _fsync_dir(db_path.parent)
+                except BaseException:
+                    try:
+                        tmp_path.unlink(missing_ok=True)
+                        SQLiteStorage._cleanup_db_sidecars(tmp_path)
+                    except OSError:
+                        pass
+                    raise
+                _invalidate_db_caches(db_path, project=project)
+        return db_path
+
+    @staticmethod
+    def delete_project_db_files(project: str, db_path: Path) -> None:
+        """Close persistent connections, unlink DB + sidecars, and invalidate caches under locks."""
+        with SQLiteStorage._get_process_lock(project):
+            with _get_db_access_lock(db_path):
+                _close_persistent_connection(db_path)
+                db_path.unlink()
+                SQLiteStorage._cleanup_db_sidecars(db_path)
+                _invalidate_db_caches(db_path, project=project)
 
     @staticmethod
     def _apply_schema_migrations(cursor: sqlite3.Cursor) -> None:
@@ -1316,8 +2166,12 @@ class SQLiteStorage:
             return []
 
         try:
-            with SQLiteStorage._get_connection(db_path) as conn:
+            with SQLiteStorage._get_connection(
+                db_path, configure_pragmas=False, must_exist=True, read_only=True
+            ) as conn:
                 return SQLiteStorage._query_run_records(conn, project)
+        except FileNotFoundError:
+            return []
         except sqlite3.OperationalError as e:
             if "no such table: metrics" in str(e):
                 return []
@@ -1331,15 +2185,38 @@ class SQLiteStorage:
         if not db_path.exists():
             return None
 
-        with SQLiteStorage._get_connection(db_path) as conn:
-            cursor = conn.cursor()
-            if SQLiteStorage._supports_run_ids(conn):
+        try:
+            with SQLiteStorage._get_connection(
+                db_path, configure_pragmas=False, must_exist=True, read_only=True
+            ) as conn:
+                cursor = conn.cursor()
+                if SQLiteStorage._supports_run_ids(conn):
+                    cursor.execute(
+                        """
+                        SELECT run_id, run_name, MIN(timestamp) as created_at
+                        FROM metrics
+                        WHERE run_name = ?
+                        GROUP BY run_id, run_name
+                        ORDER BY created_at DESC
+                        LIMIT 1
+                        """,
+                        (run_name,),
+                    )
+                    row = cursor.fetchone()
+                    if row is None:
+                        return None
+                    return {
+                        "id": row["run_id"],
+                        "name": row["run_name"],
+                        "created_at": row["created_at"],
+                    }
+
                 cursor.execute(
                     """
-                    SELECT run_id, run_name, MIN(timestamp) as created_at
+                    SELECT run_name, MIN(timestamp) as created_at
                     FROM metrics
                     WHERE run_name = ?
-                    GROUP BY run_id, run_name
+                    GROUP BY run_name
                     ORDER BY created_at DESC
                     LIMIT 1
                     """,
@@ -1349,30 +2226,12 @@ class SQLiteStorage:
                 if row is None:
                     return None
                 return {
-                    "id": row["run_id"],
+                    "id": row["run_name"],
                     "name": row["run_name"],
                     "created_at": row["created_at"],
                 }
-
-            cursor.execute(
-                """
-                SELECT run_name, MIN(timestamp) as created_at
-                FROM metrics
-                WHERE run_name = ?
-                GROUP BY run_name
-                ORDER BY created_at DESC
-                LIMIT 1
-                """,
-                (run_name,),
-            )
-            row = cursor.fetchone()
-            if row is None:
-                return None
-            return {
-                "id": row["run_name"],
-                "name": row["run_name"],
-                "created_at": row["created_at"],
-            }
+        except FileNotFoundError:
+            return None
 
     @staticmethod
     def _normalize_trace_rows_for_parquet(
@@ -1398,11 +2257,17 @@ class SQLiteStorage:
     def _read_table_rows(db_path: Path, table: str) -> list[dict[str, object]]:
         try:
             with SQLiteStorage._get_connection(
-                db_path, timeout=5.0, configure_pragmas=False
+                db_path,
+                timeout=5.0,
+                configure_pragmas=False,
+                must_exist=True,
+                read_only=True,
             ) as conn:
                 cursor = conn.cursor()
                 cursor.execute(f"SELECT * FROM {table}")
                 return [dict(row) for row in cursor.fetchall()]
+        except FileNotFoundError:
+            raise
         except Exception:
             return []
 
@@ -2374,49 +3239,52 @@ class SQLiteStorage:
         if not db_path.exists():
             return []
 
-        with SQLiteStorage._get_connection(db_path) as conn:
-            cursor = conn.cursor()
-            try:
-                query = (
-                    "SELECT timestamp, run_name, title, text, level, step FROM alerts"
-                )
-                conditions = []
-                params = []
-                run_identity = SQLiteStorage._resolve_run_identity(
-                    conn, run_name=run_name, run_id=run_id, table="alerts"
-                )
-                if run_identity is not None:
-                    conditions.append(f"{run_identity[0]} = ?")
-                    params.append(run_identity[1])
-                elif run_name is not None or run_id is not None:
-                    return []
-                if level is not None:
-                    conditions.append("level = ?")
-                    params.append(level)
-                if since is not None:
-                    conditions.append("julianday(timestamp) > julianday(?)")
-                    params.append(since)
-                if conditions:
-                    query += " WHERE " + " AND ".join(conditions)
-                query += " ORDER BY timestamp DESC"
-                cursor.execute(query, params)
+        try:
+            with SQLiteStorage._get_connection(
+                db_path, configure_pragmas=False, must_exist=True, read_only=True
+            ) as conn:
+                cursor = conn.cursor()
+                try:
+                    query = "SELECT timestamp, run_name, title, text, level, step FROM alerts"
+                    conditions = []
+                    params = []
+                    run_identity = SQLiteStorage._resolve_run_identity(
+                        conn, run_name=run_name, run_id=run_id, table="alerts"
+                    )
+                    if run_identity is not None:
+                        conditions.append(f"{run_identity[0]} = ?")
+                        params.append(run_identity[1])
+                    elif run_name is not None or run_id is not None:
+                        return []
+                    if level is not None:
+                        conditions.append("level = ?")
+                        params.append(level)
+                    if since is not None:
+                        conditions.append("julianday(timestamp) > julianday(?)")
+                        params.append(since)
+                    if conditions:
+                        query += " WHERE " + " AND ".join(conditions)
+                    query += " ORDER BY timestamp DESC"
+                    cursor.execute(query, params)
 
-                rows = cursor.fetchall()
-                return [
-                    {
-                        "timestamp": row["timestamp"],
-                        "run": row["run_name"],
-                        "title": row["title"],
-                        "text": row["text"],
-                        "level": row["level"],
-                        "step": row["step"],
-                    }
-                    for row in rows
-                ]
-            except sqlite3.OperationalError as e:
-                if "no such table: alerts" in str(e):
-                    return []
-                raise
+                    rows = cursor.fetchall()
+                    return [
+                        {
+                            "timestamp": row["timestamp"],
+                            "run": row["run_name"],
+                            "title": row["title"],
+                            "text": row["text"],
+                            "level": row["level"],
+                            "step": row["step"],
+                        }
+                        for row in rows
+                    ]
+                except sqlite3.OperationalError as e:
+                    if "no such table: alerts" in str(e):
+                        return []
+                    raise
+        except FileNotFoundError:
+            return []
 
     @staticmethod
     def get_alert_count(project: str) -> int:
@@ -2424,13 +3292,18 @@ class SQLiteStorage:
         if not db_path.exists():
             return 0
 
-        with SQLiteStorage._get_connection(db_path) as conn:
-            cursor = conn.cursor()
-            try:
-                cursor.execute("SELECT COUNT(*) FROM alerts")
-                return cursor.fetchone()[0]
-            except sqlite3.OperationalError:
-                return 0
+        try:
+            with SQLiteStorage._get_connection(
+                db_path, configure_pragmas=False, must_exist=True, read_only=True
+            ) as conn:
+                cursor = conn.cursor()
+                try:
+                    cursor.execute("SELECT COUNT(*) FROM alerts")
+                    return cursor.fetchone()[0]
+                except sqlite3.OperationalError:
+                    return 0
+        except FileNotFoundError:
+            return 0
 
     @staticmethod
     def _fetch_system_logs_with_cursor(
@@ -2474,8 +3347,14 @@ class SQLiteStorage:
         if cached is not None:
             return cached
 
+        token_before = _logs_read_cache_token(db_path)
         try:
-            with SQLiteStorage._get_connection(db_path) as conn:
+            with SQLiteStorage._get_connection(
+                db_path,
+                configure_pragmas=False,
+                must_exist=True,
+                read_only=True,
+            ) as conn:
                 cursor = conn.cursor()
                 run_identity = SQLiteStorage._resolve_run_identity(
                     conn, run_name=run, run_id=run_id, table="system_metrics"
@@ -2486,7 +3365,12 @@ class SQLiteStorage:
                     logs = SQLiteStorage._fetch_system_logs_with_cursor(
                         cursor, run_identity, max_points
                     )
-                _system_logs_read_cache_put(db_path, cache_key, logs)
+                if token_before is not None:
+                    _system_logs_read_cache_put(
+                        db_path, cache_key, logs, expected_token=token_before
+                    )
+        except FileNotFoundError:
+            return []
         except sqlite3.OperationalError as e:
             if "no such table: system_metrics" in str(e):
                 return []
@@ -2514,8 +3398,14 @@ class SQLiteStorage:
             ]
 
         out: list[dict[str, Any]] = []
+        token_before = _logs_read_cache_token(db_path)
         try:
-            with SQLiteStorage._get_connection(db_path) as conn:
+            with SQLiteStorage._get_connection(
+                db_path,
+                configure_pragmas=False,
+                must_exist=True,
+                read_only=True,
+            ) as conn:
                 cursor = conn.cursor()
                 for r in runs:
                     run = r.get("run")
@@ -2542,7 +3432,10 @@ class SQLiteStorage:
                         logs = SQLiteStorage._fetch_system_logs_with_cursor(
                             cursor, run_identity, max_points
                         )
-                    _system_logs_read_cache_put(db_path, cache_key, logs)
+                    if token_before is not None:
+                        _system_logs_read_cache_put(
+                            db_path, cache_key, logs, expected_token=token_before
+                        )
                     out.append(
                         {
                             "run": run,
@@ -2550,6 +3443,15 @@ class SQLiteStorage:
                             "logs": [{**d} for d in logs],
                         }
                     )
+        except FileNotFoundError:
+            return [
+                {
+                    "run": r.get("run"),
+                    "run_id": r.get("run_id"),
+                    "logs": [],
+                }
+                for r in runs
+            ]
         except sqlite3.OperationalError as e:
             if "no such table: system_metrics" in str(e):
                 return [
@@ -2584,14 +3486,19 @@ class SQLiteStorage:
         if not db_path.exists():
             return False
 
-        with SQLiteStorage._get_connection(db_path) as conn:
-            cursor = conn.cursor()
-            try:
-                cursor.execute("SELECT COUNT(*) FROM system_metrics LIMIT 1")
-                count = cursor.fetchone()[0]
-                return count > 0
-            except sqlite3.OperationalError:
-                return False
+        try:
+            with SQLiteStorage._get_connection(
+                db_path, configure_pragmas=False, must_exist=True, read_only=True
+            ) as conn:
+                cursor = conn.cursor()
+                try:
+                    cursor.execute("SELECT COUNT(*) FROM system_metrics LIMIT 1")
+                    count = cursor.fetchone()[0]
+                    return count > 0
+                except sqlite3.OperationalError:
+                    return False
+        except FileNotFoundError:
+            return False
 
     @staticmethod
     def get_log_count(
@@ -2602,7 +3509,9 @@ class SQLiteStorage:
         if not db_path.exists():
             return 0
         try:
-            with SQLiteStorage._get_connection(db_path) as conn:
+            with SQLiteStorage._get_connection(
+                db_path, configure_pragmas=False, must_exist=True, read_only=True
+            ) as conn:
                 cursor = conn.cursor()
                 run_identity = SQLiteStorage._resolve_run_identity(
                     conn, run_name=run, run_id=run_id
@@ -2614,6 +3523,8 @@ class SQLiteStorage:
                     (run_identity[1],),
                 )
                 return cursor.fetchone()[0]
+        except FileNotFoundError:
+            return 0
         except sqlite3.OperationalError as e:
             if "no such table: metrics" in str(e):
                 return 0
@@ -2627,7 +3538,9 @@ class SQLiteStorage:
         if not db_path.exists():
             return None
         try:
-            with SQLiteStorage._get_connection(db_path) as conn:
+            with SQLiteStorage._get_connection(
+                db_path, configure_pragmas=False, must_exist=True, read_only=True
+            ) as conn:
                 cursor = conn.cursor()
                 run_identity = SQLiteStorage._resolve_run_identity(
                     conn, run_name=run, run_id=run_id
@@ -2640,6 +3553,8 @@ class SQLiteStorage:
                 )
                 row = cursor.fetchone()
                 return row[0] if row and row[0] is not None else None
+        except FileNotFoundError:
+            return None
         except sqlite3.OperationalError as e:
             if "no such table: metrics" in str(e):
                 return None
@@ -2669,46 +3584,51 @@ class SQLiteStorage:
             except sqlite3.OperationalError:
                 return False
 
-        with SQLiteStorage._get_connection(db_path) as conn:
-            flags["metrics"] = _exists(
-                conn,
-                "SELECT 1 FROM metrics "
-                "WHERE CAST(metrics AS TEXT) GLOB '*:[0-9]*' "
-                "OR CAST(metrics AS TEXT) GLOB '*:-[0-9]*' "
-                "OR CAST(metrics AS TEXT) GLOB ? "
-                "LIMIT 1",
-                ('*"_type":"trackio.histogram"*',),
-            )
-            flags["media"] = _exists(
-                conn,
-                "SELECT 1 FROM metrics WHERE "
-                "CAST(metrics AS TEXT) GLOB ? "
-                "OR CAST(metrics AS TEXT) GLOB ? "
-                "OR CAST(metrics AS TEXT) GLOB ? "
-                "OR CAST(metrics AS TEXT) GLOB ? "
-                "OR CAST(metrics AS TEXT) GLOB ? "
-                "OR CAST(metrics AS TEXT) GLOB ? "
-                "LIMIT 1",
-                (
-                    '*"_type":"trackio.image"*',
-                    '*"_type":"trackio.video"*',
-                    '*"_type":"trackio.audio"*',
-                    '*"_type":"trackio.table"*',
-                    '*"_type":"trackio.html"*',
-                    '*"_type":"trackio.object3d"*',
-                ),
-            )
-            flags["reports"] = _exists(
-                conn,
-                "SELECT 1 FROM metrics WHERE CAST(metrics AS TEXT) GLOB ? LIMIT 1",
-                ('*"_type":"trackio.markdown"*',),
-            )
-            flags["system"] = _exists(conn, "SELECT 1 FROM system_metrics LIMIT 1")
-            flags["traces"] = _exists(conn, "SELECT 1 FROM traces LIMIT 1")
-            flags["alerts"] = _exists(conn, "SELECT 1 FROM alerts LIMIT 1")
-            flags["artifacts"] = _exists(
-                conn, "SELECT 1 FROM artifact_versions LIMIT 1"
-            )
+        try:
+            with SQLiteStorage._get_connection(
+                db_path, configure_pragmas=False, must_exist=True, read_only=True
+            ) as conn:
+                flags["metrics"] = _exists(
+                    conn,
+                    "SELECT 1 FROM metrics "
+                    "WHERE CAST(metrics AS TEXT) GLOB '*:[0-9]*' "
+                    "OR CAST(metrics AS TEXT) GLOB '*:-[0-9]*' "
+                    "OR CAST(metrics AS TEXT) GLOB ? "
+                    "LIMIT 1",
+                    ('*"_type":"trackio.histogram"*',),
+                )
+                flags["media"] = _exists(
+                    conn,
+                    "SELECT 1 FROM metrics WHERE "
+                    "CAST(metrics AS TEXT) GLOB ? "
+                    "OR CAST(metrics AS TEXT) GLOB ? "
+                    "OR CAST(metrics AS TEXT) GLOB ? "
+                    "OR CAST(metrics AS TEXT) GLOB ? "
+                    "OR CAST(metrics AS TEXT) GLOB ? "
+                    "OR CAST(metrics AS TEXT) GLOB ? "
+                    "LIMIT 1",
+                    (
+                        '*"_type":"trackio.image"*',
+                        '*"_type":"trackio.video"*',
+                        '*"_type":"trackio.audio"*',
+                        '*"_type":"trackio.table"*',
+                        '*"_type":"trackio.html"*',
+                        '*"_type":"trackio.object3d"*',
+                    ),
+                )
+                flags["reports"] = _exists(
+                    conn,
+                    "SELECT 1 FROM metrics WHERE CAST(metrics AS TEXT) GLOB ? LIMIT 1",
+                    ('*"_type":"trackio.markdown"*',),
+                )
+                flags["system"] = _exists(conn, "SELECT 1 FROM system_metrics LIMIT 1")
+                flags["traces"] = _exists(conn, "SELECT 1 FROM traces LIMIT 1")
+                flags["alerts"] = _exists(conn, "SELECT 1 FROM alerts LIMIT 1")
+                flags["artifacts"] = _exists(
+                    conn, "SELECT 1 FROM artifact_versions LIMIT 1"
+                )
+        except FileNotFoundError:
+            return flags
         return flags
 
     @staticmethod
@@ -2814,16 +3734,25 @@ class SQLiteStorage:
         grouped_indices: dict[tuple[str, ...], list[int]] = {}
         for index, row in enumerate(rows):
             metrics = orjson.loads(row["metrics"])
-            key_order = tuple(metrics)
+            if scalar_only:
+                key_order = tuple(
+                    key
+                    for key, value in metrics.items()
+                    if type(value) is float
+                    or type(value) is int
+                    or (
+                        type(value) is dict
+                        and value.get("_type") == "trackio.histogram"
+                    )
+                )
+                if not key_order:
+                    continue
+            else:
+                key_order = tuple(metrics)
             signature = signature_by_key_order.get(key_order)
             if signature is None:
-                signature = SQLiteStorage._metric_row_signature(
-                    metrics, scalar_only=scalar_only
-                )
-                if not scalar_only:
-                    signature_by_key_order[key_order] = signature
-            if scalar_only and not signature:
-                continue
+                signature = tuple(sorted(key_order))
+                signature_by_key_order[key_order] = signature
             grouped_indices.setdefault(signature, []).append(index)
 
         groups = list(grouped_indices.values())
@@ -2881,11 +3810,363 @@ class SQLiteStorage:
             """,
             (run_identity[1],),
         )
-        rows = cursor.fetchall()
-        rows = SQLiteStorage._subsample_metric_rows(
-            rows, max_points, scalar_only=scalar_only
-        )
-        return SQLiteStorage._metric_rows_to_log_dicts(rows, scalar_only=scalar_only)
+        loads = orjson.loads
+        _float = float
+        _int = int
+        _dict = dict
+
+        if max_points is None or max_points < 1:
+            results: list[dict[str, Any]] = []
+            while batch := cursor.fetchmany(_METRIC_FETCH_BATCH_SIZE):
+                for timestamp, step, metrics_blob in batch:
+                    metrics = loads(metrics_blob)
+                    if scalar_only:
+                        all_scalar = True
+                        for value in metrics.values():
+                            tv = type(value)
+                            if tv is not _float and tv is not _int:
+                                all_scalar = False
+                                break
+                        if not all_scalar:
+                            metrics = {
+                                key: value
+                                for key, value in metrics.items()
+                                if type(value) is _float
+                                or type(value) is _int
+                                or (
+                                    type(value) is _dict
+                                    and value.get("_type") == "trackio.histogram"
+                                )
+                            }
+                    else:
+                        metrics = deserialize_values(metrics)
+                    metrics["timestamp"] = timestamp
+                    metrics["step"] = step
+                    results.append(metrics)
+            return results
+
+        group_by_key_order: dict[tuple[str, ...], _StreamingMetricGroup] = {}
+        grouped: dict[tuple[str, ...], _StreamingMetricGroup] = {}
+        initial_buffer: list[tuple[int, Any, Any, dict[str, Any], tuple[str, ...]]] = []
+        promoted = False
+        row_index = 0
+
+        def _get_or_create_group(key_order: tuple[str, ...]) -> _StreamingMetricGroup:
+            signature = tuple(sorted(key_order))
+            group = grouped.get(signature)
+            if group is None:
+                group = _StreamingMetricGroup(max_points)
+                grouped[signature] = group
+            group_by_key_order[key_order] = group
+            return group
+
+        while batch := cursor.fetchmany(_METRIC_FETCH_BATCH_SIZE):
+            for timestamp, step, metrics_blob in batch:
+                raw_metrics = loads(metrics_blob)
+
+                if scalar_only:
+                    all_scalar = True
+                    for value in raw_metrics.values():
+                        tv = type(value)
+                        if tv is not _float and tv is not _int:
+                            all_scalar = False
+                            break
+                    if all_scalar:
+                        key_order = tuple(raw_metrics)
+                        metrics_dict = raw_metrics
+                    else:
+                        scalar_keys_list = [
+                            key
+                            for key, value in raw_metrics.items()
+                            if type(value) is _float
+                            or type(value) is _int
+                            or (
+                                type(value) is _dict
+                                and value.get("_type") == "trackio.histogram"
+                            )
+                        ]
+                        key_order = tuple(scalar_keys_list)
+                        metrics_dict = {
+                            key: raw_metrics[key] for key in scalar_keys_list
+                        }
+                else:
+                    key_order = tuple(raw_metrics)
+                    metrics_dict = raw_metrics
+
+                if not promoted:
+                    initial_buffer.append(
+                        (row_index, timestamp, step, metrics_dict, key_order)
+                    )
+                    row_index += 1
+                    if row_index > max_points:
+                        promoted = True
+                        for (
+                            buf_idx,
+                            buf_ts,
+                            buf_step,
+                            buf_metrics,
+                            buf_keys,
+                        ) in initial_buffer:
+                            if scalar_only and not buf_keys:
+                                continue
+                            group = group_by_key_order.get(buf_keys)
+                            if group is None:
+                                group = _get_or_create_group(buf_keys)
+                            group.add(buf_idx, buf_ts, buf_step, buf_metrics)
+                        initial_buffer.clear()
+                    continue
+
+                if scalar_only and not key_order:
+                    row_index += 1
+                    continue
+
+                group = group_by_key_order.get(key_order)
+                if group is None:
+                    group = _get_or_create_group(key_order)
+                group.add(row_index, timestamp, step, metrics_dict)
+                row_index += 1
+
+        if not promoted:
+            final_logs: list[dict[str, Any]] = []
+            if scalar_only:
+                for _, timestamp, step, metrics_dict, _ in initial_buffer:
+                    metrics_dict["timestamp"] = timestamp
+                    metrics_dict["step"] = step
+                    final_logs.append(metrics_dict)
+            else:
+                for _, timestamp, step, metrics_dict, _ in initial_buffer:
+                    metrics = deserialize_values(metrics_dict)
+                    metrics["timestamp"] = timestamp
+                    metrics["step"] = step
+                    final_logs.append(metrics)
+            return final_logs
+
+        groups = list(grouped.values())
+        total_rows = sum(group.count for group in groups)
+        if total_rows <= max_points:
+            selected_items = [
+                item for group in groups for item in group.select(group.count)
+            ]
+        else:
+            budgets = SQLiteStorage._allocate_metric_group_budgets(
+                [group.count for group in groups], max_points
+            )
+            selected_items = [
+                item
+                for group, budget in zip(groups, budgets, strict=True)
+                for item in group.select(budget)
+            ]
+
+        selected_items.sort(key=lambda item: item[0])
+        final_logs = []
+        if scalar_only:
+            for _, timestamp, step, metrics_dict in selected_items:
+                metrics_dict["timestamp"] = timestamp
+                metrics_dict["step"] = step
+                final_logs.append(metrics_dict)
+        else:
+            for _, timestamp, step, metrics_dict in selected_items:
+                metrics = deserialize_values(metrics_dict)
+                metrics["timestamp"] = timestamp
+                metrics["step"] = step
+                final_logs.append(metrics)
+        return final_logs
+
+    @staticmethod
+    def _get_logs_for_runs(
+        db_path: Path,
+        run_specs: Sequence[tuple[str | None, str | None]],
+        max_points: int | None,
+        *,
+        scalar_only: bool = False,
+    ) -> list[list[dict[str, Any]]]:
+        cache_enabled = _logs_read_cache_enabled()
+        db_key = str(db_path)
+        epoch_before = _get_db_instance_epoch(db_key)
+        file_id_before = _db_file_identity(db_path)
+
+        results: list[list[dict[str, Any]]] = [[] for _ in run_specs]
+        try:
+            with SQLiteStorage._get_connection(
+                db_path,
+                configure_pragmas=False,
+                row_factory=None,
+                must_exist=True,
+                read_only=True,
+            ) as conn:
+                if not on_spaces():
+                    conn.execute("PRAGMA cache_size = -20000")
+                with _read_snapshot(conn):
+                    cursor = conn.cursor()
+                    metrics_cols = SQLiteStorage._table_columns(conn, "metrics")
+                    if not metrics_cols:
+                        return results
+                    supports_run_ids = "run_id" in metrics_cols
+                    has_rev_schema = (
+                        cache_enabled
+                        and supports_run_ids
+                        and SQLiteStorage._has_run_revisions_schema(conn)
+                    )
+
+                    resolved_identities: list[tuple[str, str] | None] = []
+                    name_resolution_cache: dict[str, str | None] = {}
+                    for run, run_id in run_specs:
+                        if supports_run_ids:
+                            if run_id is not None:
+                                if isinstance(run_id, str):
+                                    norm_run_id = run_id
+                                else:
+                                    cast_row = cursor.execute(
+                                        "SELECT CAST(? AS TEXT)", (run_id,)
+                                    ).fetchone()
+                                    norm_run_id = (
+                                        str(cast_row[0])
+                                        if cast_row is not None
+                                        else str(run_id)
+                                    )
+                                resolved_identities.append(("run_id", norm_run_id))
+                            elif run is not None:
+                                if run not in name_resolution_cache:
+                                    cursor.execute(
+                                        """
+                                        SELECT run_id
+                                        FROM metrics
+                                        WHERE run_name = ?
+                                        GROUP BY run_id
+                                        ORDER BY MIN(timestamp) DESC
+                                        LIMIT 1
+                                        """,
+                                        (run,),
+                                    )
+                                    row = cursor.fetchone()
+                                    name_resolution_cache[run] = (
+                                        str(row[0]) if row is not None else None
+                                    )
+                                resolved_id = name_resolution_cache[run]
+                                resolved_identities.append(
+                                    ("run_id", resolved_id)
+                                    if resolved_id is not None
+                                    else None
+                                )
+                            else:
+                                resolved_identities.append(None)
+                        else:
+                            resolved = run if run is not None else run_id
+                            if resolved is None:
+                                resolved_identities.append(None)
+                            elif isinstance(resolved, str):
+                                resolved_identities.append(("run_name", resolved))
+                            else:
+                                cast_row = cursor.execute(
+                                    "SELECT CAST(? AS TEXT)", (resolved,)
+                                ).fetchone()
+                                resolved_identities.append(
+                                    (
+                                        "run_name",
+                                        str(cast_row[0])
+                                        if cast_row is not None
+                                        else str(resolved),
+                                    )
+                                )
+
+                    revs: dict[str, tuple[int, str]] = {}
+                    db_instance_id: str | None = None
+                    can_use_cache = (
+                        has_rev_schema
+                        and file_id_before is not None
+                        and file_id_before == _db_file_identity(db_path)
+                        and epoch_before == _get_db_instance_epoch(db_key)
+                    )
+                    if can_use_cache:
+                        meta_row = cursor.execute(
+                            f"SELECT instance_id FROM {_RUN_REVISIONS_META_TABLE} "
+                            "WHERE id = 1"
+                        ).fetchone()
+                        if meta_row is None or not meta_row[0]:
+                            can_use_cache = False
+                        else:
+                            db_instance_id = str(meta_row[0])
+                    if can_use_cache:
+                        unique_run_ids = list(
+                            dict.fromkeys(
+                                identity[1]
+                                for identity in resolved_identities
+                                if identity is not None and identity[0] == "run_id"
+                            )
+                        )
+                        for start in range(0, len(unique_run_ids), _SQL_IN_CHUNK):
+                            chunk = unique_run_ids[start : start + _SQL_IN_CHUNK]
+                            placeholders = ",".join("?" for _ in chunk)
+                            for row in cursor.execute(
+                                f"SELECT run_id, rev, rev_token FROM {_RUN_REVISIONS_TABLE} "
+                                f"WHERE run_id IN ({placeholders})",
+                                chunk,
+                            ):
+                                revs[str(row[0])] = (row[1], str(row[2]))
+
+                    fetched_in_batch: dict[tuple[str, str], list[dict[str, Any]]] = {}
+                    for index, identity in enumerate(resolved_identities):
+                        if identity is None:
+                            results[index] = []
+                            continue
+
+                        if can_use_cache and identity[0] == "run_id":
+                            assert file_id_before is not None
+                            assert db_instance_id is not None
+                            rev, rev_token = revs.get(identity[1], (0, ""))
+                            token: _LOGS_READ_CACHE_TOKEN = (
+                                epoch_before,
+                                file_id_before,
+                                db_instance_id,
+                                rev,
+                                rev_token,
+                            )
+                            cache_key = _logs_read_cache_key(
+                                db_path,
+                                identity[1],
+                                max_points,
+                                scalar_only=scalar_only,
+                            )
+                            cached = _logs_read_cache_get(cache_key, token)
+                            if cached is not None:
+                                results[index] = cached
+                                continue
+                            if identity in fetched_in_batch:
+                                results[index] = _clone_log_rows(
+                                    fetched_in_batch[identity]
+                                )
+                                continue
+                            logs = SQLiteStorage._fetch_metric_logs_with_cursor(
+                                cursor,
+                                identity,
+                                max_points,
+                                scalar_only=scalar_only,
+                            )
+                            fetched_in_batch[identity] = logs
+                            _logs_read_cache_put(db_path, cache_key, token, logs)
+                            results[index] = logs
+                        else:
+                            if identity in fetched_in_batch:
+                                results[index] = _clone_log_rows(
+                                    fetched_in_batch[identity]
+                                )
+                                continue
+                            logs = SQLiteStorage._fetch_metric_logs_with_cursor(
+                                cursor,
+                                identity,
+                                max_points,
+                                scalar_only=scalar_only,
+                            )
+                            fetched_in_batch[identity] = logs
+                            results[index] = logs
+        except FileNotFoundError:
+            return [[] for _ in run_specs]
+        except sqlite3.OperationalError as e:
+            if "no such table: metrics" in str(e):
+                return [[] for _ in run_specs]
+            raise
+
+        return results
 
     @staticmethod
     def get_logs(
@@ -2900,32 +4181,12 @@ class SQLiteStorage:
         if not db_path.exists():
             return []
 
-        cache_key = _logs_read_cache_key(
-            project, run, run_id, max_points, scalar_only=scalar_only
-        )
-        cached = _logs_read_cache_get(db_path, cache_key)
-        if cached is not None:
-            return cached
-
-        try:
-            with SQLiteStorage._get_connection(db_path) as conn:
-                cursor = conn.cursor()
-                run_identity = SQLiteStorage._resolve_run_identity(
-                    conn, run_name=run, run_id=run_id
-                )
-                if run_identity is None:
-                    logs: list[dict[str, Any]] = []
-                else:
-                    logs = SQLiteStorage._fetch_metric_logs_with_cursor(
-                        cursor, run_identity, max_points, scalar_only=scalar_only
-                    )
-                _logs_read_cache_put(db_path, cache_key, logs)
-        except sqlite3.OperationalError as e:
-            if "no such table: metrics" in str(e):
-                return []
-            raise
-
-        return [{**d} for d in logs]
+        return SQLiteStorage._get_logs_for_runs(
+            db_path,
+            [(run, run_id)],
+            max_points,
+            scalar_only=scalar_only,
+        )[0]
 
     @staticmethod
     def get_logs_batch(
@@ -2947,56 +4208,21 @@ class SQLiteStorage:
                 for r in runs
             ]
 
-        out: list[dict[str, Any]] = []
-        try:
-            with SQLiteStorage._get_connection(db_path) as conn:
-                cursor = conn.cursor()
-                for r in runs:
-                    run = r.get("run")
-                    run_id = r.get("run_id")
-                    cache_key = _logs_read_cache_key(
-                        project, run, run_id, max_points, scalar_only=scalar_only
-                    )
-                    cached = _logs_read_cache_get(db_path, cache_key)
-                    if cached is not None:
-                        out.append(
-                            {
-                                "run": run,
-                                "run_id": run_id,
-                                "logs": cached,
-                            }
-                        )
-                        continue
-                    run_identity = SQLiteStorage._resolve_run_identity(
-                        conn, run_name=run, run_id=run_id
-                    )
-                    if run_identity is None:
-                        logs = []
-                    else:
-                        logs = SQLiteStorage._fetch_metric_logs_with_cursor(
-                            cursor, run_identity, max_points, scalar_only=scalar_only
-                        )
-                    _logs_read_cache_put(db_path, cache_key, logs)
-                    out.append(
-                        {
-                            "run": run,
-                            "run_id": run_id,
-                            "logs": [{**d} for d in logs],
-                        }
-                    )
-        except sqlite3.OperationalError as e:
-            if "no such table: metrics" in str(e):
-                return [
-                    {
-                        "run": r.get("run"),
-                        "run_id": r.get("run_id"),
-                        "logs": [],
-                    }
-                    for r in runs
-                ]
-            raise
-
-        return out
+        run_specs = [(r.get("run"), r.get("run_id")) for r in runs]
+        logs_list = SQLiteStorage._get_logs_for_runs(
+            db_path,
+            run_specs,
+            max_points,
+            scalar_only=scalar_only,
+        )
+        return [
+            {
+                "run": r.get("run"),
+                "run_id": r.get("run_id"),
+                "logs": logs,
+            }
+            for r, logs in zip(runs, logs_list, strict=True)
+        ]
 
     @staticmethod
     def _is_trace_payload(value: Any) -> bool:
@@ -3254,7 +4480,9 @@ class SQLiteStorage:
         }.get(sort or "request_time_desc", "timestamp DESC, id DESC")
 
         try:
-            with SQLiteStorage._get_connection(db_path) as conn:
+            with SQLiteStorage._get_connection(
+                db_path, configure_pragmas=False, must_exist=True, read_only=True
+            ) as conn:
                 run_identity = SQLiteStorage._resolve_run_identity(
                     conn, run_name=run, run_id=run_id, table="traces"
                 )
@@ -3292,6 +4520,8 @@ class SQLiteStorage:
                 cursor = conn.cursor()
                 cursor.execute(query, params)
                 rows = cursor.fetchall()
+        except FileNotFoundError:
+            return []
         except sqlite3.OperationalError as e:
             if "no such table: traces" in str(e):
                 return []
@@ -3333,7 +4563,9 @@ class SQLiteStorage:
             return {"total": 0, "steps": []}
 
         try:
-            with SQLiteStorage._get_connection(db_path) as conn:
+            with SQLiteStorage._get_connection(
+                db_path, configure_pragmas=False, must_exist=True, read_only=True
+            ) as conn:
                 run_identity = SQLiteStorage._resolve_run_identity(
                     conn, run_name=run, run_id=run_id, table="traces"
                 )
@@ -3351,6 +4583,8 @@ class SQLiteStorage:
                     (run_identity[1],),
                 )
                 rows = cursor.fetchall()
+        except FileNotFoundError:
+            return {"total": 0, "steps": []}
         except sqlite3.OperationalError as e:
             if "no such table: traces" in str(e):
                 return {"total": 0, "steps": []}
@@ -3536,30 +4770,35 @@ class SQLiteStorage:
             raise FileNotFoundError(f"Project '{project}' not found.")
 
         normalized_query = SQLiteStorage._validate_read_only_query(query)
-        with SQLiteStorage._get_connection(db_path) as conn:
-            conn.set_authorizer(SQLiteStorage._query_authorizer)
-            try:
-                cursor = conn.cursor()
-                cursor.execute(normalized_query)
-                description = cursor.description or []
-                columns = [column[0] for column in description]
-                fetched = cursor.fetchmany(max_rows + 1)
-                if len(fetched) > max_rows:
-                    raise ValueError(
-                        f"Query returned more than {max_rows} rows. "
-                        "Refine the query or add a LIMIT clause."
-                    )
-                rows = [
-                    {
-                        column: SQLiteStorage._normalize_query_value(row[column])
-                        for column in columns
-                    }
-                    for row in fetched
-                ]
-            except sqlite3.DatabaseError as e:
-                raise ValueError(str(e)) from e
-            finally:
-                conn.set_authorizer(None)
+        try:
+            with SQLiteStorage._get_connection(
+                db_path, configure_pragmas=False, must_exist=True, read_only=True
+            ) as conn:
+                conn.set_authorizer(SQLiteStorage._query_authorizer)
+                try:
+                    cursor = conn.cursor()
+                    cursor.execute(normalized_query)
+                    description = cursor.description or []
+                    columns = [column[0] for column in description]
+                    fetched = cursor.fetchmany(max_rows + 1)
+                    if len(fetched) > max_rows:
+                        raise ValueError(
+                            f"Query returned more than {max_rows} rows. "
+                            "Refine the query or add a LIMIT clause."
+                        )
+                    rows = [
+                        {
+                            column: SQLiteStorage._normalize_query_value(row[column])
+                            for column in columns
+                        }
+                        for row in fetched
+                    ]
+                except sqlite3.DatabaseError as e:
+                    raise ValueError(str(e)) from e
+                finally:
+                    conn.set_authorizer(None)
+        except FileNotFoundError:
+            raise FileNotFoundError(f"Project '{project}' not found.") from None
 
         return {
             "project": project,
@@ -3577,7 +4816,9 @@ class SQLiteStorage:
             return {}
 
         try:
-            with SQLiteStorage._get_connection(db_path) as conn:
+            with SQLiteStorage._get_connection(
+                db_path, configure_pragmas=False, must_exist=True, read_only=True
+            ) as conn:
                 cursor = conn.cursor()
                 if SQLiteStorage._supports_run_ids(conn):
                     cursor.execute(
@@ -3605,6 +4846,8 @@ class SQLiteStorage:
                     results[row["run_name"]] = row["max_step"]
 
                 return results
+        except FileNotFoundError:
+            return {}
         except sqlite3.OperationalError as e:
             if "no such table: metrics" in str(e):
                 return {}
@@ -3620,7 +4863,9 @@ class SQLiteStorage:
             return None
 
         try:
-            with SQLiteStorage._get_connection(db_path) as conn:
+            with SQLiteStorage._get_connection(
+                db_path, configure_pragmas=False, must_exist=True, read_only=True
+            ) as conn:
                 cursor = conn.cursor()
                 run_identity = SQLiteStorage._resolve_run_identity(
                     conn, run_name=run, run_id=run_id
@@ -3633,6 +4878,8 @@ class SQLiteStorage:
                 )
                 result = cursor.fetchone()[0]
                 return result
+        except FileNotFoundError:
+            return None
         except sqlite3.OperationalError as e:
             if "no such table: metrics" in str(e):
                 return None
@@ -3647,35 +4894,40 @@ class SQLiteStorage:
         if not db_path.exists():
             return None
 
-        with SQLiteStorage._get_connection(db_path) as conn:
-            cursor = conn.cursor()
-            try:
-                run_identity = SQLiteStorage._resolve_run_identity(
-                    conn, run_name=run, run_id=run_id, table="metrics"
-                )
-                if run_identity is None:
-                    return None
-                config_col = (
-                    "run_id"
-                    if "run_id" in SQLiteStorage._table_columns(conn, "configs")
-                    else "run_name"
-                )
-                cursor.execute(
-                    f"""
-                    SELECT config FROM configs WHERE {config_col} = ?
-                    """,
-                    (run_identity[1],),
-                )
+        try:
+            with SQLiteStorage._get_connection(
+                db_path, configure_pragmas=False, must_exist=True, read_only=True
+            ) as conn:
+                cursor = conn.cursor()
+                try:
+                    run_identity = SQLiteStorage._resolve_run_identity(
+                        conn, run_name=run, run_id=run_id, table="metrics"
+                    )
+                    if run_identity is None:
+                        return None
+                    config_col = (
+                        "run_id"
+                        if "run_id" in SQLiteStorage._table_columns(conn, "configs")
+                        else "run_name"
+                    )
+                    cursor.execute(
+                        f"""
+                        SELECT config FROM configs WHERE {config_col} = ?
+                        """,
+                        (run_identity[1],),
+                    )
 
-                row = cursor.fetchone()
-                if row:
-                    config = orjson.loads(row["config"])
-                    return deserialize_values(config)
-                return None
-            except sqlite3.OperationalError as e:
-                if "no such table: configs" in str(e):
+                    row = cursor.fetchone()
+                    if row:
+                        config = orjson.loads(row["config"])
+                        return deserialize_values(config)
                     return None
-                raise
+                except sqlite3.OperationalError as e:
+                    if "no such table: configs" in str(e):
+                        return None
+                    raise
+        except FileNotFoundError:
+            return None
 
     @staticmethod
     def _run_name_still_in_use(cursor, run_name, excluding_run_id) -> bool:
@@ -3806,62 +5058,65 @@ class SQLiteStorage:
             return False
 
         with SQLiteStorage._get_process_lock(project):
-            with SQLiteStorage._get_connection(db_path) as conn:
-                cursor = conn.cursor()
-                try:
-                    run_identity = SQLiteStorage._resolve_run_identity(
-                        conn, run_name=run, run_id=run_id
-                    )
-                    if run_identity is None:
-                        run_identity = SQLiteStorage._artifact_only_run_identity(
-                            conn, run, run_id
-                        )
-                    if run_identity is None:
-                        return False
-                    cursor.execute(
-                        f"DELETE FROM metrics WHERE {run_identity[0]} = ?",
-                        (run_identity[1],),
-                    )
-                    config_identity = SQLiteStorage._resolve_run_identity(
-                        conn, run_name=run, run_id=run_id, table="configs"
-                    )
-                    if config_identity is not None:
-                        cursor.execute(
-                            f"DELETE FROM configs WHERE {config_identity[0]} = ?",
-                            (config_identity[1],),
-                        )
+            try:
+                with SQLiteStorage._get_connection(db_path, must_exist=True) as conn:
+                    cursor = conn.cursor()
                     try:
-                        cursor.execute(
-                            f"DELETE FROM system_metrics WHERE {run_identity[0]} = ?",
-                            (run_identity[1],),
+                        run_identity = SQLiteStorage._resolve_run_identity(
+                            conn, run_name=run, run_id=run_id
                         )
-                    except sqlite3.OperationalError:
-                        pass
-                    try:
-                        cursor.execute(
-                            f"DELETE FROM alerts WHERE {run_identity[0]} = ?",
-                            (run_identity[1],),
-                        )
-                    except sqlite3.OperationalError:
-                        pass
-                    try:
-                        trace_identity = SQLiteStorage._resolve_run_identity(
-                            conn, run_name=run, run_id=run_id, table="traces"
-                        )
-                        if trace_identity is not None:
-                            cursor.execute(
-                                f"DELETE FROM traces WHERE {trace_identity[0]} = ?",
-                                (trace_identity[1],),
+                        if run_identity is None:
+                            run_identity = SQLiteStorage._artifact_only_run_identity(
+                                conn, run, run_id
                             )
-                    except sqlite3.OperationalError:
-                        pass
-                    SQLiteStorage._detach_run_artifact_refs(
-                        cursor, run_identity[0], run_identity[1], run
-                    )
-                    conn.commit()
-                    return True
-                except sqlite3.Error:
-                    return False
+                        if run_identity is None:
+                            return False
+                        cursor.execute(
+                            f"DELETE FROM metrics WHERE {run_identity[0]} = ?",
+                            (run_identity[1],),
+                        )
+                        config_identity = SQLiteStorage._resolve_run_identity(
+                            conn, run_name=run, run_id=run_id, table="configs"
+                        )
+                        if config_identity is not None:
+                            cursor.execute(
+                                f"DELETE FROM configs WHERE {config_identity[0]} = ?",
+                                (config_identity[1],),
+                            )
+                        try:
+                            cursor.execute(
+                                f"DELETE FROM system_metrics WHERE {run_identity[0]} = ?",
+                                (run_identity[1],),
+                            )
+                        except sqlite3.OperationalError:
+                            pass
+                        try:
+                            cursor.execute(
+                                f"DELETE FROM alerts WHERE {run_identity[0]} = ?",
+                                (run_identity[1],),
+                            )
+                        except sqlite3.OperationalError:
+                            pass
+                        try:
+                            trace_identity = SQLiteStorage._resolve_run_identity(
+                                conn, run_name=run, run_id=run_id, table="traces"
+                            )
+                            if trace_identity is not None:
+                                cursor.execute(
+                                    f"DELETE FROM traces WHERE {trace_identity[0]} = ?",
+                                    (trace_identity[1],),
+                                )
+                        except sqlite3.OperationalError:
+                            pass
+                        SQLiteStorage._detach_run_artifact_refs(
+                            cursor, run_identity[0], run_identity[1], run
+                        )
+                        conn.commit()
+                        return True
+                    except sqlite3.Error:
+                        return False
+            except FileNotFoundError:
+                return False
 
     @staticmethod
     def _update_media_paths(obj, old_prefix, new_prefix):
@@ -4034,187 +5289,195 @@ class SQLiteStorage:
             raise ValueError(f"Project '{project}' does not exist")
 
         with SQLiteStorage._get_process_lock(project):
-            with SQLiteStorage._get_connection(db_path) as conn:
-                cursor = conn.cursor()
-                trace_columns = SQLiteStorage._table_columns(conn, "traces")
-                if trace_columns and "spans" not in trace_columns:
-                    cursor.execute(
-                        "ALTER TABLE traces ADD COLUMN spans TEXT NOT NULL DEFAULT '[]'"
+            try:
+                with SQLiteStorage._get_connection(db_path, must_exist=True) as conn:
+                    cursor = conn.cursor()
+                    trace_columns = SQLiteStorage._table_columns(conn, "traces")
+                    if trace_columns and "spans" not in trace_columns:
+                        cursor.execute(
+                            "ALTER TABLE traces ADD COLUMN spans TEXT NOT NULL DEFAULT '[]'"
+                        )
+                    supports_run_ids = SQLiteStorage._supports_run_ids(conn)
+                    run_identity = SQLiteStorage._resolve_run_identity(
+                        conn, run_name=old_name, run_id=run_id
                     )
-                supports_run_ids = SQLiteStorage._supports_run_ids(conn)
-                run_identity = SQLiteStorage._resolve_run_identity(
-                    conn, run_name=old_name, run_id=run_id
-                )
-                if run_identity is None:
-                    run_identity = SQLiteStorage._artifact_only_run_identity(
-                        conn, old_name, run_id
-                    )
-                if run_identity is None:
-                    raise ValueError(
-                        f"Run '{old_name}' does not exist in project '{project}'"
-                    )
-
-                run_col, run_value = run_identity
-
-                if not supports_run_ids:
-                    cursor.execute(
-                        "SELECT COUNT(*) FROM metrics WHERE run_name = ?", (new_name,)
-                    )
-                    if cursor.fetchone()[0] > 0:
+                    if run_identity is None:
+                        run_identity = SQLiteStorage._artifact_only_run_identity(
+                            conn, old_name, run_id
+                        )
+                    if run_identity is None:
                         raise ValueError(
-                            f"A run named '{new_name}' already exists in project '{project}'"
+                            f"Run '{old_name}' does not exist in project '{project}'"
                         )
 
-                try:
-                    cursor.execute(
-                        f"SELECT id, metrics FROM metrics WHERE {run_col} = ?",
-                        (run_value,),
-                    )
-                    metrics_rows = cursor.fetchall()
+                    run_col, run_value = run_identity
 
-                    target_media = (
-                        None
-                        if source_media is None
-                        else SQLiteStorage._media_relocation_target(
-                            source_media, target_dir
+                    if not supports_run_ids:
+                        cursor.execute(
+                            "SELECT COUNT(*) FROM metrics WHERE run_name = ?",
+                            (new_name,),
                         )
-                    )
-                    shared_media = (
-                        supports_run_ids
-                        and SQLiteStorage._run_name_still_in_use(
-                            cursor, old_name, run_value
-                        )
-                    )
-                    new_prefix = SQLiteStorage._media_prefix(
-                        target_media or target_dir, project
-                    )
-                    old_prefix = (
-                        new_prefix
-                        if target_media is None or source_media is None
-                        else SQLiteStorage._media_prefix(source_media, project)
-                    )
-
-                    updated_rows = []
-                    for row in metrics_rows:
-                        metrics_data = orjson.loads(row["metrics"])
-                        metrics_deserialized = deserialize_values(metrics_data)
-                        updated = SQLiteStorage._update_media_paths(
-                            metrics_deserialized, old_prefix, new_prefix
-                        )
-                        updated_rows.append(
-                            (
-                                new_name,
-                                orjson.dumps(serialize_values(updated)),
-                                row["id"],
+                        if cursor.fetchone()[0] > 0:
+                            raise ValueError(
+                                f"A run named '{new_name}' already exists in project '{project}'"
                             )
-                        )
-
-                    cursor.executemany(
-                        "UPDATE metrics SET run_name = ?, metrics = ? WHERE id = ?",
-                        updated_rows,
-                    )
-
-                    config_col = (
-                        "run_id"
-                        if "run_id" in SQLiteStorage._table_columns(conn, "configs")
-                        else "run_name"
-                    )
-                    cursor.execute(
-                        f"UPDATE configs SET run_name = ? WHERE {config_col} = ?",
-                        (new_name, run_value),
-                    )
 
                     try:
                         cursor.execute(
-                            f"UPDATE system_metrics SET run_name = ? WHERE {run_col} = ?",
-                            (new_name, run_value),
-                        )
-                    except sqlite3.OperationalError:
-                        pass
-
-                    try:
-                        cursor.execute(
-                            f"UPDATE alerts SET run_name = ? WHERE {run_col} = ?",
-                            (new_name, run_value),
-                        )
-                    except sqlite3.OperationalError:
-                        pass
-
-                    try:
-                        cursor.execute(
-                            f"""
-                            SELECT id, run_id, timestamp, step, key, trace_index, messages, metadata, search_text, log_id, space_id, spans
-                            FROM traces WHERE {run_col} = ?
-                            """,
+                            f"SELECT id, metrics FROM metrics WHERE {run_col} = ?",
                             (run_value,),
                         )
-                        trace_rows = cursor.fetchall()
-                        updated_trace_rows = SQLiteStorage._rewrite_trace_rows(
-                            trace_rows,
-                            new_name,
-                            old_prefix,
-                            new_prefix,
-                            run_id=new_name if not supports_run_ids else None,
+                        metrics_rows = cursor.fetchall()
+
+                        target_media = (
+                            None
+                            if source_media is None
+                            else SQLiteStorage._media_relocation_target(
+                                source_media, target_dir
+                            )
+                        )
+                        shared_media = (
+                            supports_run_ids
+                            and SQLiteStorage._run_name_still_in_use(
+                                cursor, old_name, run_value
+                            )
+                        )
+                        new_prefix = SQLiteStorage._media_prefix(
+                            target_media or target_dir, project
+                        )
+                        old_prefix = (
+                            new_prefix
+                            if target_media is None or source_media is None
+                            else SQLiteStorage._media_prefix(source_media, project)
+                        )
+
+                        updated_rows = []
+                        for row in metrics_rows:
+                            metrics_data = orjson.loads(row["metrics"])
+                            metrics_deserialized = deserialize_values(metrics_data)
+                            updated = SQLiteStorage._update_media_paths(
+                                metrics_deserialized, old_prefix, new_prefix
+                            )
+                            updated_rows.append(
+                                (
+                                    new_name,
+                                    orjson.dumps(serialize_values(updated)),
+                                    row["id"],
+                                )
+                            )
+
+                        cursor.executemany(
+                            "UPDATE metrics SET run_name = ?, metrics = ? WHERE id = ?",
+                            updated_rows,
+                        )
+
+                        config_col = (
+                            "run_id"
+                            if "run_id" in SQLiteStorage._table_columns(conn, "configs")
+                            else "run_name"
                         )
                         cursor.execute(
-                            f"DELETE FROM traces WHERE {run_col} = ?", (run_value,)
+                            f"UPDATE configs SET run_name = ? WHERE {config_col} = ?",
+                            (new_name, run_value),
                         )
-                        cursor.executemany(
-                            """
-                            INSERT INTO traces
-                            (id, run_id, timestamp, run_name, step, key, trace_index, messages, metadata, search_text, log_id, space_id, spans)
-                            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                            """,
-                            updated_trace_rows,
-                        )
-                    except sqlite3.OperationalError:
-                        pass
 
-                    legacy_rows_renameable = (
-                        run_col == "run_id"
-                        and not SQLiteStorage._run_name_still_in_use(
-                            cursor, old_name, run_value
-                        )
-                    )
-                    for table, id_col, name_col in (
-                        ("run_artifact_links", "run_id", "run_name"),
-                        ("external_run_artifact_links", "run_id", "run_name"),
-                        ("artifact_versions", "producer_run_id", "producer_run_name"),
-                    ):
                         try:
-                            if run_col == "run_id":
-                                if legacy_rows_renameable:
-                                    cursor.execute(
-                                        f"UPDATE {table} SET {name_col} = ? "
-                                        f"WHERE {id_col} = ? "
-                                        f"OR ({id_col} IS NULL AND {name_col} = ?)",
-                                        (new_name, run_value, old_name),
-                                    )
-                                else:
-                                    cursor.execute(
-                                        f"UPDATE {table} SET {name_col} = ? "
-                                        f"WHERE {id_col} = ?",
-                                        (new_name, run_value),
-                                    )
-                            else:
-                                cursor.execute(
-                                    f"UPDATE {table} SET {name_col} = ? "
-                                    f"WHERE {name_col} = ?",
-                                    (new_name, run_value),
-                                )
+                            cursor.execute(
+                                f"UPDATE system_metrics SET run_name = ? WHERE {run_col} = ?",
+                                (new_name, run_value),
+                            )
                         except sqlite3.OperationalError:
                             pass
 
-                    if target_media is not None and source_media is not None:
-                        SQLiteStorage._relocate_media_dir(
-                            source_media, target_media, keep_source=shared_media
-                        )
+                        try:
+                            cursor.execute(
+                                f"UPDATE alerts SET run_name = ? WHERE {run_col} = ?",
+                                (new_name, run_value),
+                            )
+                        except sqlite3.OperationalError:
+                            pass
 
-                    conn.commit()
-                except sqlite3.Error as e:
-                    raise RuntimeError(
-                        f"Database error while renaming run '{old_name}' to '{new_name}': {e}"
-                    ) from e
+                        try:
+                            cursor.execute(
+                                f"""
+                                SELECT id, run_id, timestamp, step, key, trace_index, messages, metadata, search_text, log_id, space_id, spans
+                                FROM traces WHERE {run_col} = ?
+                                """,
+                                (run_value,),
+                            )
+                            trace_rows = cursor.fetchall()
+                            updated_trace_rows = SQLiteStorage._rewrite_trace_rows(
+                                trace_rows,
+                                new_name,
+                                old_prefix,
+                                new_prefix,
+                                run_id=new_name if not supports_run_ids else None,
+                            )
+                            cursor.execute(
+                                f"DELETE FROM traces WHERE {run_col} = ?", (run_value,)
+                            )
+                            cursor.executemany(
+                                """
+                                INSERT INTO traces
+                                (id, run_id, timestamp, run_name, step, key, trace_index, messages, metadata, search_text, log_id, space_id, spans)
+                                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                                """,
+                                updated_trace_rows,
+                            )
+                        except sqlite3.OperationalError:
+                            pass
+
+                        legacy_rows_renameable = (
+                            run_col == "run_id"
+                            and not SQLiteStorage._run_name_still_in_use(
+                                cursor, old_name, run_value
+                            )
+                        )
+                        for table, id_col, name_col in (
+                            ("run_artifact_links", "run_id", "run_name"),
+                            ("external_run_artifact_links", "run_id", "run_name"),
+                            (
+                                "artifact_versions",
+                                "producer_run_id",
+                                "producer_run_name",
+                            ),
+                        ):
+                            try:
+                                if run_col == "run_id":
+                                    if legacy_rows_renameable:
+                                        cursor.execute(
+                                            f"UPDATE {table} SET {name_col} = ? "
+                                            f"WHERE {id_col} = ? "
+                                            f"OR ({id_col} IS NULL AND {name_col} = ?)",
+                                            (new_name, run_value, old_name),
+                                        )
+                                    else:
+                                        cursor.execute(
+                                            f"UPDATE {table} SET {name_col} = ? "
+                                            f"WHERE {id_col} = ?",
+                                            (new_name, run_value),
+                                        )
+                                else:
+                                    cursor.execute(
+                                        f"UPDATE {table} SET {name_col} = ? "
+                                        f"WHERE {name_col} = ?",
+                                        (new_name, run_value),
+                                    )
+                            except sqlite3.OperationalError:
+                                pass
+
+                        if target_media is not None and source_media is not None:
+                            SQLiteStorage._relocate_media_dir(
+                                source_media, target_media, keep_source=shared_media
+                            )
+
+                        conn.commit()
+                    except sqlite3.Error as e:
+                        raise RuntimeError(
+                            f"Database error while renaming run '{old_name}' to '{new_name}': {e}"
+                        ) from e
+            except FileNotFoundError:
+                raise ValueError(f"Project '{project}' does not exist") from None
 
     @staticmethod
     def move_run(
@@ -4248,409 +5511,431 @@ class SQLiteStorage:
         )
         with SQLiteStorage._get_process_lock(first_lock):
             with SQLiteStorage._get_process_lock(second_lock):
-                with SQLiteStorage._get_connection(source_db_path) as source_conn:
-                    source_cursor = source_conn.cursor()
+                try:
+                    with SQLiteStorage._get_connection(
+                        source_db_path, must_exist=True
+                    ) as source_conn:
+                        source_cursor = source_conn.cursor()
 
-                    metrics_has_run_id = SQLiteStorage._supports_run_ids(
-                        source_conn, "metrics"
-                    )
-                    configs_has_run_id = SQLiteStorage._supports_run_ids(
-                        source_conn, "configs"
-                    )
-                    system_has_run_id = SQLiteStorage._supports_run_ids(
-                        source_conn, "system_metrics"
-                    )
-                    alerts_has_run_id = SQLiteStorage._supports_run_ids(
-                        source_conn, "alerts"
-                    )
-
-                    metrics_identity = SQLiteStorage._resolve_run_identity(
-                        source_conn, run_name=run, run_id=run_id, table="metrics"
-                    )
-                    if metrics_identity is None:
-                        return False
-                    metrics_col, metrics_val = metrics_identity
-
-                    configs_identity = SQLiteStorage._resolve_run_identity(
-                        source_conn, run_name=run, run_id=run_id, table="configs"
-                    )
-                    system_identity = SQLiteStorage._resolve_run_identity(
-                        source_conn,
-                        run_name=run,
-                        run_id=run_id,
-                        table="system_metrics",
-                    )
-                    alerts_identity = SQLiteStorage._resolve_run_identity(
-                        source_conn, run_name=run, run_id=run_id, table="alerts"
-                    )
-                    traces_identity = SQLiteStorage._resolve_run_identity(
-                        source_conn, run_name=run, run_id=run_id, table="traces"
-                    )
-
-                    source_cursor.execute(
-                        f"SELECT * FROM metrics WHERE {metrics_col} = ?",
-                        (metrics_val,),
-                    )
-                    metrics_rows = source_cursor.fetchall()
-
-                    config_row = None
-                    if configs_identity is not None:
-                        configs_col, configs_val = configs_identity
-                        configs_select = (
-                            "SELECT config, created_at"
-                            + (", run_id" if configs_has_run_id else "")
-                            + f" FROM configs WHERE {configs_col} = ?"
+                        metrics_has_run_id = SQLiteStorage._supports_run_ids(
+                            source_conn, "metrics"
                         )
-                        source_cursor.execute(configs_select, (configs_val,))
-                        config_row = source_cursor.fetchone()
+                        configs_has_run_id = SQLiteStorage._supports_run_ids(
+                            source_conn, "configs"
+                        )
+                        system_has_run_id = SQLiteStorage._supports_run_ids(
+                            source_conn, "system_metrics"
+                        )
+                        alerts_has_run_id = SQLiteStorage._supports_run_ids(
+                            source_conn, "alerts"
+                        )
 
-                    system_metrics_rows = []
-                    if system_identity is not None:
-                        try:
-                            system_col, system_val = system_identity
-                            source_cursor.execute(
-                                f"SELECT * FROM system_metrics WHERE {system_col} = ?",
-                                (system_val,),
+                        metrics_identity = SQLiteStorage._resolve_run_identity(
+                            source_conn, run_name=run, run_id=run_id, table="metrics"
+                        )
+                        if metrics_identity is None:
+                            return False
+                        metrics_col, metrics_val = metrics_identity
+
+                        configs_identity = SQLiteStorage._resolve_run_identity(
+                            source_conn, run_name=run, run_id=run_id, table="configs"
+                        )
+                        system_identity = SQLiteStorage._resolve_run_identity(
+                            source_conn,
+                            run_name=run,
+                            run_id=run_id,
+                            table="system_metrics",
+                        )
+                        alerts_identity = SQLiteStorage._resolve_run_identity(
+                            source_conn, run_name=run, run_id=run_id, table="alerts"
+                        )
+                        traces_identity = SQLiteStorage._resolve_run_identity(
+                            source_conn, run_name=run, run_id=run_id, table="traces"
+                        )
+
+                        source_cursor.execute(
+                            f"SELECT * FROM metrics WHERE {metrics_col} = ?",
+                            (metrics_val,),
+                        )
+                        metrics_rows = source_cursor.fetchall()
+
+                        config_row = None
+                        if configs_identity is not None:
+                            configs_col, configs_val = configs_identity
+                            configs_select = (
+                                "SELECT config, created_at"
+                                + (", run_id" if configs_has_run_id else "")
+                                + f" FROM configs WHERE {configs_col} = ?"
                             )
-                            system_metrics_rows = source_cursor.fetchall()
-                        except sqlite3.OperationalError:
-                            system_metrics_rows = []
+                            source_cursor.execute(configs_select, (configs_val,))
+                            config_row = source_cursor.fetchone()
 
-                    alert_rows = []
-                    if alerts_identity is not None:
-                        try:
-                            alerts_col, alerts_val = alerts_identity
-                            alerts_select = (
-                                "SELECT timestamp, title, text, level, step, alert_id"
-                                + (", run_id" if alerts_has_run_id else "")
-                                + f" FROM alerts WHERE {alerts_col} = ?"
-                            )
-                            source_cursor.execute(alerts_select, (alerts_val,))
-                            alert_rows = source_cursor.fetchall()
-                        except sqlite3.OperationalError:
-                            alert_rows = []
-
-                    trace_rows = []
-                    if traces_identity is not None:
-                        try:
-                            traces_col, traces_val = traces_identity
-                            source_has_trace_spans = (
-                                "spans"
-                                in SQLiteStorage._table_columns(source_conn, "traces")
-                            )
-                            trace_spans_select = (
-                                ", spans" if source_has_trace_spans else ""
-                            )
-                            source_cursor.execute(
-                                f"""
-                                SELECT id, run_id, timestamp, step, key, trace_index, messages, metadata, search_text, log_id, space_id{trace_spans_select}
-                                FROM traces WHERE {traces_col} = ?
-                                """,
-                                (traces_val,),
-                            )
-                            trace_rows = source_cursor.fetchall()
-                        except sqlite3.OperationalError:
-                            trace_rows = []
-
-                    if (
-                        not metrics_rows
-                        and not config_row
-                        and not system_metrics_rows
-                        and not trace_rows
-                    ):
-                        return False
-
-                    with SQLiteStorage._get_connection(target_db_path) as target_conn:
-                        target_cursor = target_conn.cursor()
-
-                        target_media = SQLiteStorage._media_relocation_target(
-                            source_media, target_dir
-                        )
-                        shared_media = (
-                            metrics_col == "run_id"
-                            and SQLiteStorage._run_name_still_in_use(
-                                source_cursor, run, metrics_val
-                            )
-                        )
-                        old_prefix = SQLiteStorage._media_prefix(source_media, project)
-                        new_prefix = SQLiteStorage._media_prefix(
-                            target_media or source_media, project
-                        )
-                        target_metrics_run_id = SQLiteStorage._supports_run_ids(
-                            target_conn, "metrics"
-                        )
-                        target_configs_run_id = SQLiteStorage._supports_run_ids(
-                            target_conn, "configs"
-                        )
-                        target_system_run_id = SQLiteStorage._supports_run_ids(
-                            target_conn, "system_metrics"
-                        )
-                        target_alerts_run_id = SQLiteStorage._supports_run_ids(
-                            target_conn, "alerts"
-                        )
-                        target_traces_run_id = SQLiteStorage._supports_run_ids(
-                            target_conn, "traces"
-                        )
-
-                        needs_generated_run_id = (
-                            target_metrics_run_id
-                            or target_configs_run_id
-                            or target_system_run_id
-                            or target_alerts_run_id
-                            or target_traces_run_id
-                        ) and not (
-                            metrics_has_run_id
-                            or configs_has_run_id
-                            or system_has_run_id
-                            or alerts_has_run_id
-                        )
-                        generated_run_id = (
-                            uuid.uuid4().hex if needs_generated_run_id else None
-                        )
-
-                        use_metrics_run_id = (
-                            metrics_has_run_id and target_metrics_run_id
-                        )
-                        metrics_sync_columns = SQLiteStorage._sync_columns(
-                            source_conn, target_conn, "metrics"
-                        )
-                        updated_rows = SQLiteStorage._rewrite_metrics_rows(
-                            metrics_rows,
-                            run,
-                            old_prefix,
-                            new_prefix,
-                            include_run_id=use_metrics_run_id,
-                            extra_columns=metrics_sync_columns,
-                        )
-                        metrics_columns = ["timestamp", "run_name", "step", "metrics"]
-                        if use_metrics_run_id:
-                            metrics_columns.append("run_id")
-                        metrics_columns.extend(metrics_sync_columns)
-                        if (
-                            not use_metrics_run_id
-                            and target_metrics_run_id
-                            and generated_run_id is not None
-                        ):
-                            metrics_columns.append("run_id")
-                            updated_rows = [
-                                row + (generated_run_id,) for row in updated_rows
-                            ]
-                        target_cursor.executemany(
-                            f"INSERT INTO metrics ({', '.join(metrics_columns)}) "
-                            f"VALUES ({', '.join('?' * len(metrics_columns))})",
-                            updated_rows,
-                        )
-
-                        if config_row:
-                            if (
-                                configs_has_run_id
-                                and target_configs_run_id
-                                and "run_id" in config_row.keys()
-                            ):
-                                target_cursor.execute(
-                                    """
-                                    INSERT OR REPLACE INTO configs (run_name, config, created_at, run_id)
-                                    VALUES (?, ?, ?, ?)
-                                    """,
-                                    (
-                                        run,
-                                        config_row["config"],
-                                        config_row["created_at"],
-                                        config_row["run_id"],
-                                    ),
-                                )
-                            elif target_configs_run_id and generated_run_id is not None:
-                                target_cursor.execute(
-                                    """
-                                    INSERT OR REPLACE INTO configs (run_name, config, created_at, run_id)
-                                    VALUES (?, ?, ?, ?)
-                                    """,
-                                    (
-                                        run,
-                                        config_row["config"],
-                                        config_row["created_at"],
-                                        generated_run_id,
-                                    ),
-                                )
-                            else:
-                                target_cursor.execute(
-                                    """
-                                    INSERT OR REPLACE INTO configs (run_name, config, created_at)
-                                    VALUES (?, ?, ?)
-                                    """,
-                                    (
-                                        run,
-                                        config_row["config"],
-                                        config_row["created_at"],
-                                    ),
-                                )
-
-                        system_sync_columns = SQLiteStorage._sync_columns(
-                            source_conn, target_conn, "system_metrics"
-                        )
-                        for row in system_metrics_rows:
-                            system_values = {
-                                "timestamp": row["timestamp"],
-                                "run_name": run,
-                                "metrics": row["metrics"],
-                            }
-                            if (
-                                system_has_run_id
-                                and target_system_run_id
-                                and "run_id" in row.keys()
-                            ):
-                                system_values["run_id"] = row["run_id"]
-                            elif target_system_run_id and generated_run_id is not None:
-                                system_values["run_id"] = generated_run_id
-                            for col in system_sync_columns:
-                                system_values[col] = row[col]
+                        system_metrics_rows = []
+                        if system_identity is not None:
                             try:
-                                target_cursor.execute(
-                                    f"INSERT INTO system_metrics ({', '.join(system_values)}) "
-                                    f"VALUES ({', '.join('?' * len(system_values))})",
-                                    tuple(system_values.values()),
+                                system_col, system_val = system_identity
+                                source_cursor.execute(
+                                    f"SELECT * FROM system_metrics WHERE {system_col} = ?",
+                                    (system_val,),
                                 )
+                                system_metrics_rows = source_cursor.fetchall()
                             except sqlite3.OperationalError:
-                                pass
+                                system_metrics_rows = []
 
-                        for row in alert_rows:
+                        alert_rows = []
+                        if alerts_identity is not None:
                             try:
+                                alerts_col, alerts_val = alerts_identity
+                                alerts_select = (
+                                    "SELECT timestamp, title, text, level, step, alert_id"
+                                    + (", run_id" if alerts_has_run_id else "")
+                                    + f" FROM alerts WHERE {alerts_col} = ?"
+                                )
+                                source_cursor.execute(alerts_select, (alerts_val,))
+                                alert_rows = source_cursor.fetchall()
+                            except sqlite3.OperationalError:
+                                alert_rows = []
+
+                        trace_rows = []
+                        if traces_identity is not None:
+                            try:
+                                traces_col, traces_val = traces_identity
+                                source_has_trace_spans = (
+                                    "spans"
+                                    in SQLiteStorage._table_columns(
+                                        source_conn, "traces"
+                                    )
+                                )
+                                trace_spans_select = (
+                                    ", spans" if source_has_trace_spans else ""
+                                )
+                                source_cursor.execute(
+                                    f"""
+                                    SELECT id, run_id, timestamp, step, key, trace_index, messages, metadata, search_text, log_id, space_id{trace_spans_select}
+                                    FROM traces WHERE {traces_col} = ?
+                                    """,
+                                    (traces_val,),
+                                )
+                                trace_rows = source_cursor.fetchall()
+                            except sqlite3.OperationalError:
+                                trace_rows = []
+
+                        if (
+                            not metrics_rows
+                            and not config_row
+                            and not system_metrics_rows
+                            and not trace_rows
+                        ):
+                            return False
+
+                        with SQLiteStorage._get_connection(
+                            target_db_path, must_exist=True
+                        ) as target_conn:
+                            target_cursor = target_conn.cursor()
+
+                            target_media = SQLiteStorage._media_relocation_target(
+                                source_media, target_dir
+                            )
+                            shared_media = (
+                                metrics_col == "run_id"
+                                and SQLiteStorage._run_name_still_in_use(
+                                    source_cursor, run, metrics_val
+                                )
+                            )
+                            old_prefix = SQLiteStorage._media_prefix(
+                                source_media, project
+                            )
+                            new_prefix = SQLiteStorage._media_prefix(
+                                target_media or source_media, project
+                            )
+                            target_metrics_run_id = SQLiteStorage._supports_run_ids(
+                                target_conn, "metrics"
+                            )
+                            target_configs_run_id = SQLiteStorage._supports_run_ids(
+                                target_conn, "configs"
+                            )
+                            target_system_run_id = SQLiteStorage._supports_run_ids(
+                                target_conn, "system_metrics"
+                            )
+                            target_alerts_run_id = SQLiteStorage._supports_run_ids(
+                                target_conn, "alerts"
+                            )
+                            target_traces_run_id = SQLiteStorage._supports_run_ids(
+                                target_conn, "traces"
+                            )
+
+                            needs_generated_run_id = (
+                                target_metrics_run_id
+                                or target_configs_run_id
+                                or target_system_run_id
+                                or target_alerts_run_id
+                                or target_traces_run_id
+                            ) and not (
+                                metrics_has_run_id
+                                or configs_has_run_id
+                                or system_has_run_id
+                                or alerts_has_run_id
+                            )
+                            generated_run_id = (
+                                uuid.uuid4().hex if needs_generated_run_id else None
+                            )
+
+                            use_metrics_run_id = (
+                                metrics_has_run_id and target_metrics_run_id
+                            )
+                            metrics_sync_columns = SQLiteStorage._sync_columns(
+                                source_conn, target_conn, "metrics"
+                            )
+                            updated_rows = SQLiteStorage._rewrite_metrics_rows(
+                                metrics_rows,
+                                run,
+                                old_prefix,
+                                new_prefix,
+                                include_run_id=use_metrics_run_id,
+                                extra_columns=metrics_sync_columns,
+                            )
+                            metrics_columns = [
+                                "timestamp",
+                                "run_name",
+                                "step",
+                                "metrics",
+                            ]
+                            if use_metrics_run_id:
+                                metrics_columns.append("run_id")
+                            metrics_columns.extend(metrics_sync_columns)
+                            if (
+                                not use_metrics_run_id
+                                and target_metrics_run_id
+                                and generated_run_id is not None
+                            ):
+                                metrics_columns.append("run_id")
+                                updated_rows = [
+                                    row + (generated_run_id,) for row in updated_rows
+                                ]
+                            target_cursor.executemany(
+                                f"INSERT INTO metrics ({', '.join(metrics_columns)}) "
+                                f"VALUES ({', '.join('?' * len(metrics_columns))})",
+                                updated_rows,
+                            )
+
+                            if config_row:
                                 if (
-                                    alerts_has_run_id
-                                    and target_alerts_run_id
-                                    and "run_id" in row.keys()
+                                    configs_has_run_id
+                                    and target_configs_run_id
+                                    and "run_id" in config_row.keys()
                                 ):
                                     target_cursor.execute(
                                         """
-                                        INSERT OR IGNORE INTO alerts (timestamp, run_name, title, text, level, step, alert_id, run_id)
-                                        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                                        INSERT OR REPLACE INTO configs (run_name, config, created_at, run_id)
+                                        VALUES (?, ?, ?, ?)
                                         """,
                                         (
-                                            row["timestamp"],
                                             run,
-                                            row["title"],
-                                            row["text"],
-                                            row["level"],
-                                            row["step"],
-                                            row["alert_id"],
-                                            row["run_id"],
+                                            config_row["config"],
+                                            config_row["created_at"],
+                                            config_row["run_id"],
                                         ),
                                     )
                                 elif (
-                                    target_alerts_run_id
+                                    target_configs_run_id
                                     and generated_run_id is not None
                                 ):
                                     target_cursor.execute(
                                         """
-                                        INSERT OR IGNORE INTO alerts (timestamp, run_name, title, text, level, step, alert_id, run_id)
-                                        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                                        INSERT OR REPLACE INTO configs (run_name, config, created_at, run_id)
+                                        VALUES (?, ?, ?, ?)
                                         """,
                                         (
-                                            row["timestamp"],
                                             run,
-                                            row["title"],
-                                            row["text"],
-                                            row["level"],
-                                            row["step"],
-                                            row["alert_id"],
+                                            config_row["config"],
+                                            config_row["created_at"],
                                             generated_run_id,
                                         ),
                                     )
                                 else:
                                     target_cursor.execute(
                                         """
-                                        INSERT OR IGNORE INTO alerts (timestamp, run_name, title, text, level, step, alert_id)
-                                        VALUES (?, ?, ?, ?, ?, ?, ?)
+                                        INSERT OR REPLACE INTO configs (run_name, config, created_at)
+                                        VALUES (?, ?, ?)
                                         """,
                                         (
-                                            row["timestamp"],
                                             run,
-                                            row["title"],
-                                            row["text"],
-                                            row["level"],
-                                            row["step"],
-                                            row["alert_id"],
+                                            config_row["config"],
+                                            config_row["created_at"],
                                         ),
                                     )
-                            except sqlite3.OperationalError:
-                                pass
 
-                        if trace_rows:
-                            trace_run_id = None
-                            if target_traces_run_id:
-                                if generated_run_id is not None:
-                                    trace_run_id = generated_run_id
-                                elif traces_identity is not None and trace_rows:
-                                    trace_run_id = trace_rows[0]["run_id"]
-                            updated_trace_rows = SQLiteStorage._rewrite_trace_rows(
-                                trace_rows,
-                                run,
-                                old_prefix,
-                                new_prefix,
-                                run_id=trace_run_id,
+                            system_sync_columns = SQLiteStorage._sync_columns(
+                                source_conn, target_conn, "system_metrics"
                             )
-                            try:
-                                target_cursor.executemany(
-                                    """
-                                    INSERT OR IGNORE INTO traces
-                                    (id, run_id, timestamp, run_name, step, key, trace_index, messages, metadata, search_text, log_id, space_id, spans)
-                                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                                    """,
-                                    updated_trace_rows,
+                            for row in system_metrics_rows:
+                                system_values = {
+                                    "timestamp": row["timestamp"],
+                                    "run_name": run,
+                                    "metrics": row["metrics"],
+                                }
+                                if (
+                                    system_has_run_id
+                                    and target_system_run_id
+                                    and "run_id" in row.keys()
+                                ):
+                                    system_values["run_id"] = row["run_id"]
+                                elif (
+                                    target_system_run_id
+                                    and generated_run_id is not None
+                                ):
+                                    system_values["run_id"] = generated_run_id
+                                for col in system_sync_columns:
+                                    system_values[col] = row[col]
+                                try:
+                                    target_cursor.execute(
+                                        f"INSERT INTO system_metrics ({', '.join(system_values)}) "
+                                        f"VALUES ({', '.join('?' * len(system_values))})",
+                                        tuple(system_values.values()),
+                                    )
+                                except sqlite3.OperationalError:
+                                    pass
+
+                            for row in alert_rows:
+                                try:
+                                    if (
+                                        alerts_has_run_id
+                                        and target_alerts_run_id
+                                        and "run_id" in row.keys()
+                                    ):
+                                        target_cursor.execute(
+                                            """
+                                            INSERT OR IGNORE INTO alerts (timestamp, run_name, title, text, level, step, alert_id, run_id)
+                                            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                                            """,
+                                            (
+                                                row["timestamp"],
+                                                run,
+                                                row["title"],
+                                                row["text"],
+                                                row["level"],
+                                                row["step"],
+                                                row["alert_id"],
+                                                row["run_id"],
+                                            ),
+                                        )
+                                    elif (
+                                        target_alerts_run_id
+                                        and generated_run_id is not None
+                                    ):
+                                        target_cursor.execute(
+                                            """
+                                            INSERT OR IGNORE INTO alerts (timestamp, run_name, title, text, level, step, alert_id, run_id)
+                                            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                                            """,
+                                            (
+                                                row["timestamp"],
+                                                run,
+                                                row["title"],
+                                                row["text"],
+                                                row["level"],
+                                                row["step"],
+                                                row["alert_id"],
+                                                generated_run_id,
+                                            ),
+                                        )
+                                    else:
+                                        target_cursor.execute(
+                                            """
+                                            INSERT OR IGNORE INTO alerts (timestamp, run_name, title, text, level, step, alert_id)
+                                            VALUES (?, ?, ?, ?, ?, ?, ?)
+                                            """,
+                                            (
+                                                row["timestamp"],
+                                                run,
+                                                row["title"],
+                                                row["text"],
+                                                row["level"],
+                                                row["step"],
+                                                row["alert_id"],
+                                            ),
+                                        )
+                                except sqlite3.OperationalError:
+                                    pass
+
+                            if trace_rows:
+                                trace_run_id = None
+                                if target_traces_run_id:
+                                    if generated_run_id is not None:
+                                        trace_run_id = generated_run_id
+                                    elif traces_identity is not None and trace_rows:
+                                        trace_run_id = trace_rows[0]["run_id"]
+                                updated_trace_rows = SQLiteStorage._rewrite_trace_rows(
+                                    trace_rows,
+                                    run,
+                                    old_prefix,
+                                    new_prefix,
+                                    run_id=trace_run_id,
                                 )
-                            except sqlite3.OperationalError:
-                                pass
+                                try:
+                                    target_cursor.executemany(
+                                        """
+                                        INSERT OR IGNORE INTO traces
+                                        (id, run_id, timestamp, run_name, step, key, trace_index, messages, metadata, search_text, log_id, space_id, spans)
+                                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                                        """,
+                                        updated_trace_rows,
+                                    )
+                                except sqlite3.OperationalError:
+                                    pass
 
-                        target_conn.commit()
+                            target_conn.commit()
 
-                        if target_media is not None:
-                            SQLiteStorage._relocate_media_dir(
-                                source_media, target_media, keep_source=shared_media
-                            )
+                            if target_media is not None:
+                                SQLiteStorage._relocate_media_dir(
+                                    source_media, target_media, keep_source=shared_media
+                                )
 
-                        source_cursor.execute(
-                            f"DELETE FROM metrics WHERE {metrics_col} = ?",
-                            (metrics_val,),
-                        )
-                        if configs_identity is not None:
-                            configs_col, configs_val = configs_identity
                             source_cursor.execute(
-                                f"DELETE FROM configs WHERE {configs_col} = ?",
-                                (configs_val,),
+                                f"DELETE FROM metrics WHERE {metrics_col} = ?",
+                                (metrics_val,),
                             )
-                        if system_identity is not None:
-                            try:
-                                system_col, system_val = system_identity
+                            if configs_identity is not None:
+                                configs_col, configs_val = configs_identity
                                 source_cursor.execute(
-                                    f"DELETE FROM system_metrics WHERE {system_col} = ?",
-                                    (system_val,),
+                                    f"DELETE FROM configs WHERE {configs_col} = ?",
+                                    (configs_val,),
                                 )
-                            except sqlite3.OperationalError:
-                                pass
-                        if alerts_identity is not None:
-                            try:
-                                alerts_col, alerts_val = alerts_identity
-                                source_cursor.execute(
-                                    f"DELETE FROM alerts WHERE {alerts_col} = ?",
-                                    (alerts_val,),
-                                )
-                            except sqlite3.OperationalError:
-                                pass
-                        if traces_identity is not None:
-                            try:
-                                traces_col, traces_val = traces_identity
-                                source_cursor.execute(
-                                    f"DELETE FROM traces WHERE {traces_col} = ?",
-                                    (traces_val,),
-                                )
-                            except sqlite3.OperationalError:
-                                pass
-                        SQLiteStorage._detach_run_artifact_refs(
-                            source_cursor, metrics_col, metrics_val, run
-                        )
-                        source_conn.commit()
+                            if system_identity is not None:
+                                try:
+                                    system_col, system_val = system_identity
+                                    source_cursor.execute(
+                                        f"DELETE FROM system_metrics WHERE {system_col} = ?",
+                                        (system_val,),
+                                    )
+                                except sqlite3.OperationalError:
+                                    pass
+                            if alerts_identity is not None:
+                                try:
+                                    alerts_col, alerts_val = alerts_identity
+                                    source_cursor.execute(
+                                        f"DELETE FROM alerts WHERE {alerts_col} = ?",
+                                        (alerts_val,),
+                                    )
+                                except sqlite3.OperationalError:
+                                    pass
+                            if traces_identity is not None:
+                                try:
+                                    traces_col, traces_val = traces_identity
+                                    source_cursor.execute(
+                                        f"DELETE FROM traces WHERE {traces_col} = ?",
+                                        (traces_val,),
+                                    )
+                                except sqlite3.OperationalError:
+                                    pass
+                            SQLiteStorage._detach_run_artifact_refs(
+                                source_cursor, metrics_col, metrics_val, run
+                            )
+                            source_conn.commit()
 
-                        return True
+                            return True
+                except FileNotFoundError:
+                    return False
 
     @staticmethod
     def get_all_run_configs(project: str) -> dict[str, dict]:
@@ -4659,25 +5944,30 @@ class SQLiteStorage:
         if not db_path.exists():
             return {}
 
-        with SQLiteStorage._get_connection(db_path) as conn:
-            cursor = conn.cursor()
-            try:
-                config_col = (
-                    "run_id"
-                    if SQLiteStorage._supports_run_ids(conn, "configs")
-                    else "run_name"
-                )
-                cursor.execute(f"SELECT {config_col}, config FROM configs")
+        try:
+            with SQLiteStorage._get_connection(
+                db_path, configure_pragmas=False, must_exist=True, read_only=True
+            ) as conn:
+                cursor = conn.cursor()
+                try:
+                    config_col = (
+                        "run_id"
+                        if SQLiteStorage._supports_run_ids(conn, "configs")
+                        else "run_name"
+                    )
+                    cursor.execute(f"SELECT {config_col}, config FROM configs")
 
-                results = {}
-                for row in cursor.fetchall():
-                    config = orjson.loads(row["config"])
-                    results[row[config_col]] = deserialize_values(config)
-                return results
-            except sqlite3.OperationalError as e:
-                if "no such table: configs" in str(e):
-                    return {}
-                raise
+                    results = {}
+                    for row in cursor.fetchall():
+                        config = orjson.loads(row["config"])
+                        results[row[config_col]] = deserialize_values(config)
+                    return results
+                except sqlite3.OperationalError as e:
+                    if "no such table: configs" in str(e):
+                        return {}
+                    raise
+        except FileNotFoundError:
+            return {}
 
     @staticmethod
     def get_metric_values(
@@ -4705,44 +5995,51 @@ class SQLiteStorage:
         if not db_path.exists():
             return []
 
-        with SQLiteStorage._get_connection(db_path) as conn:
-            cursor = conn.cursor()
-            run_identity = SQLiteStorage._resolve_run_identity(
-                conn, run_name=run, run_id=run_id, table="metrics"
-            )
-            if run_identity is None:
-                return []
+        try:
+            with SQLiteStorage._get_connection(
+                db_path, configure_pragmas=False, must_exist=True, read_only=True
+            ) as conn:
+                cursor = conn.cursor()
+                run_identity = SQLiteStorage._resolve_run_identity(
+                    conn, run_name=run, run_id=run_id, table="metrics"
+                )
+                if run_identity is None:
+                    return []
 
-            query = f"SELECT timestamp, step, metrics FROM metrics WHERE {run_identity[0]} = ?"
-            params: list = [run_identity[1]]
+                query = f"SELECT timestamp, step, metrics FROM metrics WHERE {run_identity[0]} = ?"
+                params: list = [run_identity[1]]
 
-            if step is not None:
-                query += " AND step = ?"
-                params.append(step)
-            elif around_step is not None and window is not None:
-                query += " AND step >= ? AND step <= ?"
-                params.extend([around_step - int(window), around_step + int(window)])
-            elif at_time is not None and window is not None:
-                query += _AT_TIME_WINDOW_SQL
-                params.extend(_at_time_window_params(at_time, window))
-
-            query += " ORDER BY timestamp"
-            cursor.execute(query, params)
-
-            rows = cursor.fetchall()
-            results = []
-            for row in rows:
-                metrics = orjson.loads(row["metrics"])
-                metrics = deserialize_values(metrics)
-                if metric_name in metrics:
-                    results.append(
-                        {
-                            "timestamp": row["timestamp"],
-                            "step": row["step"],
-                            "value": metrics[metric_name],
-                        }
+                if step is not None:
+                    query += " AND step = ?"
+                    params.append(step)
+                elif around_step is not None and window is not None:
+                    query += " AND step >= ? AND step <= ?"
+                    params.extend(
+                        [around_step - int(window), around_step + int(window)]
                     )
-            return SQLiteStorage._subsample_evenly(results, max_points)
+                elif at_time is not None and window is not None:
+                    query += _AT_TIME_WINDOW_SQL
+                    params.extend(_at_time_window_params(at_time, window))
+
+                query += " ORDER BY timestamp"
+                cursor.execute(query, params)
+
+                rows = cursor.fetchall()
+                results = []
+                for row in rows:
+                    metrics = orjson.loads(row["metrics"])
+                    metrics = deserialize_values(metrics)
+                    if metric_name in metrics:
+                        results.append(
+                            {
+                                "timestamp": row["timestamp"],
+                                "step": row["step"],
+                                "value": metrics[metric_name],
+                            }
+                        )
+                return SQLiteStorage._subsample_evenly(results, max_points)
+        except FileNotFoundError:
+            return []
 
     @staticmethod
     def _subsample_evenly(rows: list[Any], max_points: int | None) -> list[Any]:
@@ -4774,44 +6071,51 @@ class SQLiteStorage:
         if not db_path.exists():
             return {}
 
-        with SQLiteStorage._get_connection(db_path) as conn:
-            cursor = conn.cursor()
-            run_identity = SQLiteStorage._resolve_run_identity(
-                conn, run_name=run, run_id=run_id, table="metrics"
-            )
-            if run_identity is None:
-                return {}
-            query = f"SELECT timestamp, step, metrics FROM metrics WHERE {run_identity[0]} = ?"
-            params: list = [run_identity[1]]
+        try:
+            with SQLiteStorage._get_connection(
+                db_path, configure_pragmas=False, must_exist=True, read_only=True
+            ) as conn:
+                cursor = conn.cursor()
+                run_identity = SQLiteStorage._resolve_run_identity(
+                    conn, run_name=run, run_id=run_id, table="metrics"
+                )
+                if run_identity is None:
+                    return {}
+                query = f"SELECT timestamp, step, metrics FROM metrics WHERE {run_identity[0]} = ?"
+                params: list = [run_identity[1]]
 
-            if step is not None:
-                query += " AND step = ?"
-                params.append(step)
-            elif around_step is not None and window is not None:
-                query += " AND step >= ? AND step <= ?"
-                params.extend([around_step - int(window), around_step + int(window)])
-            elif at_time is not None and window is not None:
-                query += _AT_TIME_WINDOW_SQL
-                params.extend(_at_time_window_params(at_time, window))
-
-            query += " ORDER BY timestamp"
-            cursor.execute(query, params)
-
-            result: dict[str, list[dict]] = {}
-            for row in cursor.fetchall():
-                metrics = orjson.loads(row["metrics"])
-                metrics = deserialize_values(metrics)
-                for key, value in metrics.items():
-                    if key not in result:
-                        result[key] = []
-                    result[key].append(
-                        {
-                            "timestamp": row["timestamp"],
-                            "step": row["step"],
-                            "value": value,
-                        }
+                if step is not None:
+                    query += " AND step = ?"
+                    params.append(step)
+                elif around_step is not None and window is not None:
+                    query += " AND step >= ? AND step <= ?"
+                    params.extend(
+                        [around_step - int(window), around_step + int(window)]
                     )
-            return result
+                elif at_time is not None and window is not None:
+                    query += _AT_TIME_WINDOW_SQL
+                    params.extend(_at_time_window_params(at_time, window))
+
+                query += " ORDER BY timestamp"
+                cursor.execute(query, params)
+
+                result: dict[str, list[dict]] = {}
+                for row in cursor.fetchall():
+                    metrics = orjson.loads(row["metrics"])
+                    metrics = deserialize_values(metrics)
+                    for key, value in metrics.items():
+                        if key not in result:
+                            result[key] = []
+                        result[key].append(
+                            {
+                                "timestamp": row["timestamp"],
+                                "step": row["step"],
+                                "value": value,
+                            }
+                        )
+                return result
+        except FileNotFoundError:
+            return {}
 
     @staticmethod
     def get_all_metrics_for_run(
@@ -4838,37 +6142,42 @@ class SQLiteStorage:
         if not db_path.exists():
             return []
 
-        with SQLiteStorage._get_connection(db_path) as conn:
-            cursor = conn.cursor()
-            try:
-                run_identity = SQLiteStorage._resolve_run_identity(
-                    conn, run_name=run, run_id=run_id, table=table
-                )
-                if run_identity is None:
-                    return []
-                cursor.execute(
-                    f"""
-                    SELECT metrics
-                    FROM {table}
-                    WHERE {run_identity[0]} = ?
-                    ORDER BY timestamp
-                    """,
-                    (run_identity[1],),
-                )
+        try:
+            with SQLiteStorage._get_connection(
+                db_path, configure_pragmas=False, must_exist=True, read_only=True
+            ) as conn:
+                cursor = conn.cursor()
+                try:
+                    run_identity = SQLiteStorage._resolve_run_identity(
+                        conn, run_name=run, run_id=run_id, table=table
+                    )
+                    if run_identity is None:
+                        return []
+                    cursor.execute(
+                        f"""
+                        SELECT metrics
+                        FROM {table}
+                        WHERE {run_identity[0]} = ?
+                        ORDER BY timestamp
+                        """,
+                        (run_identity[1],),
+                    )
 
-                rows = cursor.fetchall()
-                all_metrics = set()
-                for row in rows:
-                    metrics = orjson.loads(row["metrics"])
-                    metrics = deserialize_values(metrics)
-                    for key in metrics.keys():
-                        if key not in exclude_keys:
-                            all_metrics.add(key)
-                return sorted(list(all_metrics))
-            except sqlite3.OperationalError as e:
-                if f"no such table: {table}" in str(e):
-                    return []
-                raise
+                    rows = cursor.fetchall()
+                    all_metrics = set()
+                    for row in rows:
+                        metrics = orjson.loads(row["metrics"])
+                        metrics = deserialize_values(metrics)
+                        for key in metrics.keys():
+                            if key not in exclude_keys:
+                                all_metrics.add(key)
+                    return sorted(list(all_metrics))
+                except sqlite3.OperationalError as e:
+                    if f"no such table: {table}" in str(e):
+                        return []
+                    raise
+        except FileNotFoundError:
+            return []
 
     @staticmethod
     def set_project_metadata(project: str, key: str, value: str) -> None:
@@ -4886,16 +6195,21 @@ class SQLiteStorage:
         db_path = SQLiteStorage.get_project_db_path(project)
         if not db_path.exists():
             return None
-        with SQLiteStorage._get_connection(db_path) as conn:
-            cursor = conn.cursor()
-            try:
-                cursor.execute(
-                    "SELECT value FROM project_metadata WHERE key = ?", (key,)
-                )
-                row = cursor.fetchone()
-                return row[0] if row else None
-            except sqlite3.OperationalError:
-                return None
+        try:
+            with SQLiteStorage._get_connection(
+                db_path, configure_pragmas=False, must_exist=True, read_only=True
+            ) as conn:
+                cursor = conn.cursor()
+                try:
+                    cursor.execute(
+                        "SELECT value FROM project_metadata WHERE key = ?", (key,)
+                    )
+                    row = cursor.fetchone()
+                    return row[0] if row else None
+                except sqlite3.OperationalError:
+                    return None
+        except FileNotFoundError:
+            return None
 
     @staticmethod
     def get_space_id(project: str) -> str | None:
@@ -4906,48 +6220,53 @@ class SQLiteStorage:
         db_path = SQLiteStorage.get_project_db_path(project)
         if not db_path.exists():
             return False
-        with SQLiteStorage._get_connection(db_path) as conn:
-            cursor = conn.cursor()
-            try:
-                cursor.execute(
-                    "SELECT EXISTS(SELECT 1 FROM metrics WHERE space_id IS NOT NULL "
-                    "AND (? IS NULL OR space_id = ?) LIMIT 1)",
-                    (space_id, space_id),
-                )
-                if cursor.fetchone()[0]:
-                    return True
-            except sqlite3.OperationalError:
-                pass
-            try:
-                cursor.execute(
-                    "SELECT EXISTS(SELECT 1 FROM system_metrics WHERE space_id IS NOT NULL "
-                    "AND (? IS NULL OR space_id = ?) LIMIT 1)",
-                    (space_id, space_id),
-                )
-                if cursor.fetchone()[0]:
-                    return True
-            except sqlite3.OperationalError:
-                pass
-            try:
-                cursor.execute(
-                    "SELECT EXISTS(SELECT 1 FROM traces WHERE space_id IS NOT NULL "
-                    "AND (? IS NULL OR space_id = ?) LIMIT 1)",
-                    (space_id, space_id),
-                )
-                if cursor.fetchone()[0]:
-                    return True
-            except sqlite3.OperationalError:
-                pass
-            try:
-                cursor.execute(
-                    "SELECT EXISTS(SELECT 1 FROM pending_uploads "
-                    "WHERE (? IS NULL OR space_id = ?) LIMIT 1)",
-                    (space_id, space_id),
-                )
-                if cursor.fetchone()[0]:
-                    return True
-            except sqlite3.OperationalError:
-                pass
+        try:
+            with SQLiteStorage._get_connection(
+                db_path, configure_pragmas=False, must_exist=True, read_only=True
+            ) as conn:
+                cursor = conn.cursor()
+                try:
+                    cursor.execute(
+                        "SELECT EXISTS(SELECT 1 FROM metrics WHERE space_id IS NOT NULL "
+                        "AND (? IS NULL OR space_id = ?) LIMIT 1)",
+                        (space_id, space_id),
+                    )
+                    if cursor.fetchone()[0]:
+                        return True
+                except sqlite3.OperationalError:
+                    pass
+                try:
+                    cursor.execute(
+                        "SELECT EXISTS(SELECT 1 FROM system_metrics WHERE space_id IS NOT NULL "
+                        "AND (? IS NULL OR space_id = ?) LIMIT 1)",
+                        (space_id, space_id),
+                    )
+                    if cursor.fetchone()[0]:
+                        return True
+                except sqlite3.OperationalError:
+                    pass
+                try:
+                    cursor.execute(
+                        "SELECT EXISTS(SELECT 1 FROM traces WHERE space_id IS NOT NULL "
+                        "AND (? IS NULL OR space_id = ?) LIMIT 1)",
+                        (space_id, space_id),
+                    )
+                    if cursor.fetchone()[0]:
+                        return True
+                except sqlite3.OperationalError:
+                    pass
+                try:
+                    cursor.execute(
+                        "SELECT EXISTS(SELECT 1 FROM pending_uploads "
+                        "WHERE (? IS NULL OR space_id = ?) LIMIT 1)",
+                        (space_id, space_id),
+                    )
+                    if cursor.fetchone()[0]:
+                        return True
+                except sqlite3.OperationalError:
+                    pass
+                return False
+        except FileNotFoundError:
             return False
 
     @staticmethod
@@ -4982,44 +6301,51 @@ class SQLiteStorage:
         if not db_path.exists():
             return None
         extra_cols = ", ".join(extra_fields) + ", " if extra_fields else ""
-        with SQLiteStorage._get_connection(db_path) as conn:
-            cursor = conn.cursor()
-            try:
-                run_id_col = (
-                    "run_id, " if SQLiteStorage._supports_run_ids(conn, table) else ""
-                )
-                cursor.execute(
-                    f"""SELECT id, timestamp, {run_id_col}run_name, {extra_cols}metrics, log_id, space_id
-                    FROM {table} WHERE space_id IS NOT NULL
-                    AND (? IS NULL OR space_id = ?)""",
-                    (space_id, space_id),
-                )
-            except sqlite3.OperationalError:
-                return None
-            rows = cursor.fetchall()
-            if not rows:
-                return None
-            logs = []
-            ids = []
-            for row in rows:
-                metrics = deserialize_values(orjson.loads(row["metrics"]))
-                entry = {
-                    "project": project,
-                    "run": row["run_name"],
-                    "run_id": row["run_name"],
-                    "metrics": metrics,
-                    "timestamp": row["timestamp"],
-                    "log_id": row["log_id"],
-                }
-                if "run_id" in row.keys():
-                    entry["run_id"] = row["run_id"]
-                for field in extra_fields or []:
-                    entry[field] = row[field]
-                if include_config:
-                    entry["config"] = None
-                logs.append(entry)
-                ids.append(row["id"])
-            return {"logs": logs, "ids": ids, "space_id": rows[0]["space_id"]}
+        try:
+            with SQLiteStorage._get_connection(
+                db_path, configure_pragmas=False, must_exist=True, read_only=True
+            ) as conn:
+                cursor = conn.cursor()
+                try:
+                    run_id_col = (
+                        "run_id, "
+                        if SQLiteStorage._supports_run_ids(conn, table)
+                        else ""
+                    )
+                    cursor.execute(
+                        f"""SELECT id, timestamp, {run_id_col}run_name, {extra_cols}metrics, log_id, space_id
+                        FROM {table} WHERE space_id IS NOT NULL
+                        AND (? IS NULL OR space_id = ?)""",
+                        (space_id, space_id),
+                    )
+                except sqlite3.OperationalError:
+                    return None
+                rows = cursor.fetchall()
+                if not rows:
+                    return None
+                logs = []
+                ids = []
+                for row in rows:
+                    metrics = deserialize_values(orjson.loads(row["metrics"]))
+                    entry = {
+                        "project": project,
+                        "run": row["run_name"],
+                        "run_id": row["run_name"],
+                        "metrics": metrics,
+                        "timestamp": row["timestamp"],
+                        "log_id": row["log_id"],
+                    }
+                    if "run_id" in row.keys():
+                        entry["run_id"] = row["run_id"]
+                    for field in extra_fields or []:
+                        entry[field] = row[field]
+                    if include_config:
+                        entry["config"] = None
+                    logs.append(entry)
+                    ids.append(row["id"])
+                return {"logs": logs, "ids": ids, "space_id": rows[0]["space_id"]}
+        except FileNotFoundError:
+            return None
 
     @staticmethod
     def clear_pending_system_logs(project: str, metric_ids: list[int]) -> None:
@@ -5036,49 +6362,56 @@ class SQLiteStorage:
         db_path = SQLiteStorage.get_project_db_path(project)
         if not db_path.exists():
             return None
-        with SQLiteStorage._get_connection(db_path) as conn:
-            has_spans = "spans" in SQLiteStorage._table_columns(conn, "traces")
-            spans_select = ", spans" if has_spans else ""
-            cursor = conn.cursor()
-            try:
-                cursor.execute(
-                    f"""SELECT id, run_id, run_name, step, key, trace_index, timestamp,
-                    messages, metadata, log_id, space_id{spans_select}
-                    FROM traces WHERE space_id IS NOT NULL
-                    AND (? IS NULL OR space_id = ?)
-                    ORDER BY timestamp, key, trace_index""",
-                    (space_id, space_id),
-                )
-            except sqlite3.OperationalError:
-                return None
-            rows = cursor.fetchall()
-            if not rows:
-                return None
-            traces = []
-            ids = []
-            for row in rows:
-                payload = {
-                    "_type": TRACE_PAYLOAD_TYPE,
-                    "messages": deserialize_values(orjson.loads(row["messages"])),
-                    "metadata": deserialize_values(orjson.loads(row["metadata"])),
-                }
-                if has_spans:
-                    payload["spans"] = deserialize_values(orjson.loads(row["spans"]))
-                traces.append(
-                    {
-                        "project": project,
-                        "run": row["run_name"],
-                        "run_id": row["run_id"],
-                        "step": row["step"],
-                        "timestamp": row["timestamp"],
-                        "key": row["key"],
-                        "trace_index": row["trace_index"],
-                        "log_id": row["log_id"],
-                        "payload": payload,
+        try:
+            with SQLiteStorage._get_connection(
+                db_path, configure_pragmas=False, must_exist=True, read_only=True
+            ) as conn:
+                has_spans = "spans" in SQLiteStorage._table_columns(conn, "traces")
+                spans_select = ", spans" if has_spans else ""
+                cursor = conn.cursor()
+                try:
+                    cursor.execute(
+                        f"""SELECT id, run_id, run_name, step, key, trace_index, timestamp,
+                        messages, metadata, log_id, space_id{spans_select}
+                        FROM traces WHERE space_id IS NOT NULL
+                        AND (? IS NULL OR space_id = ?)
+                        ORDER BY timestamp, key, trace_index""",
+                        (space_id, space_id),
+                    )
+                except sqlite3.OperationalError:
+                    return None
+                rows = cursor.fetchall()
+                if not rows:
+                    return None
+                traces = []
+                ids = []
+                for row in rows:
+                    payload = {
+                        "_type": TRACE_PAYLOAD_TYPE,
+                        "messages": deserialize_values(orjson.loads(row["messages"])),
+                        "metadata": deserialize_values(orjson.loads(row["metadata"])),
                     }
-                )
-                ids.append(row["id"])
-            return {"traces": traces, "ids": ids, "space_id": rows[0]["space_id"]}
+                    if has_spans:
+                        payload["spans"] = deserialize_values(
+                            orjson.loads(row["spans"])
+                        )
+                    traces.append(
+                        {
+                            "project": project,
+                            "run": row["run_name"],
+                            "run_id": row["run_id"],
+                            "step": row["step"],
+                            "timestamp": row["timestamp"],
+                            "key": row["key"],
+                            "trace_index": row["trace_index"],
+                            "log_id": row["log_id"],
+                            "payload": payload,
+                        }
+                    )
+                    ids.append(row["id"])
+                return {"traces": traces, "ids": ids, "space_id": rows[0]["space_id"]}
+        except FileNotFoundError:
+            return None
 
     @staticmethod
     def clear_pending_traces(project: str, trace_ids: list[str]) -> None:
@@ -5092,68 +6425,78 @@ class SQLiteStorage:
         if not db_path.exists():
             return
         with SQLiteStorage._get_process_lock(project):
-            with SQLiteStorage._get_connection(db_path) as conn:
-                placeholders = ",".join("?" * len(ids))
-                conn.execute(
-                    f"UPDATE {table} SET space_id = NULL WHERE id IN ({placeholders})",
-                    ids,
-                )
-                conn.commit()
+            try:
+                with SQLiteStorage._get_connection(db_path, must_exist=True) as conn:
+                    placeholders = ",".join("?" * len(ids))
+                    conn.execute(
+                        f"UPDATE {table} SET space_id = NULL WHERE id IN ({placeholders})",
+                        ids,
+                    )
+                    conn.commit()
+            except FileNotFoundError:
+                return
 
     @staticmethod
     def get_pending_uploads(project: str, space_id: str | None = None) -> dict | None:
         db_path = SQLiteStorage.get_project_db_path(project)
         if not db_path.exists():
             return None
-        with SQLiteStorage._get_connection(db_path) as conn:
-            cursor = conn.cursor()
-            try:
-                columns = SQLiteStorage._table_columns(conn, "pending_uploads")
-                select_cols = [
-                    "id",
-                    "space_id",
-                    "run_name",
-                    "step",
-                    "file_path",
-                    "relative_path",
-                ]
-                if "run_id" in columns:
-                    select_cols.insert(2, "run_id")
-                if "kind" in columns:
-                    select_cols.append("kind")
-                if "digest" in columns:
-                    select_cols.append("digest")
-                cursor.execute(
-                    f"SELECT {', '.join(select_cols)} FROM pending_uploads "
-                    "WHERE (? IS NULL OR space_id = ?)",
-                    (space_id, space_id),
-                )
-            except sqlite3.OperationalError:
-                return None
-            rows = cursor.fetchall()
-            if not rows:
-                return None
-            uploads = []
-            ids = []
-            for row in rows:
-                keys = row.keys()
-                uploads.append(
-                    {
-                        "project": project,
-                        "run": row["run_name"],
-                        "run_id": (
-                            row["run_id"] if "run_id" in keys else row["run_name"]
-                        )
-                        or row["run_name"],
-                        "step": row["step"],
-                        "file_path": row["file_path"],
-                        "relative_path": row["relative_path"],
-                        "kind": row["kind"] if "kind" in keys else MEDIA_UPLOAD_KIND,
-                        "digest": row["digest"] if "digest" in keys else None,
-                    }
-                )
-                ids.append(row["id"])
-            return {"uploads": uploads, "ids": ids, "space_id": rows[0]["space_id"]}
+        try:
+            with SQLiteStorage._get_connection(
+                db_path, configure_pragmas=False, must_exist=True, read_only=True
+            ) as conn:
+                cursor = conn.cursor()
+                try:
+                    columns = SQLiteStorage._table_columns(conn, "pending_uploads")
+                    select_cols = [
+                        "id",
+                        "space_id",
+                        "run_name",
+                        "step",
+                        "file_path",
+                        "relative_path",
+                    ]
+                    if "run_id" in columns:
+                        select_cols.insert(2, "run_id")
+                    if "kind" in columns:
+                        select_cols.append("kind")
+                    if "digest" in columns:
+                        select_cols.append("digest")
+                    cursor.execute(
+                        f"SELECT {', '.join(select_cols)} FROM pending_uploads "
+                        "WHERE (? IS NULL OR space_id = ?)",
+                        (space_id, space_id),
+                    )
+                except sqlite3.OperationalError:
+                    return None
+                rows = cursor.fetchall()
+                if not rows:
+                    return None
+                uploads = []
+                ids = []
+                for row in rows:
+                    keys = row.keys()
+                    uploads.append(
+                        {
+                            "project": project,
+                            "run": row["run_name"],
+                            "run_id": (
+                                row["run_id"] if "run_id" in keys else row["run_name"]
+                            )
+                            or row["run_name"],
+                            "step": row["step"],
+                            "file_path": row["file_path"],
+                            "relative_path": row["relative_path"],
+                            "kind": row["kind"]
+                            if "kind" in keys
+                            else MEDIA_UPLOAD_KIND,
+                            "digest": row["digest"] if "digest" in keys else None,
+                        }
+                    )
+                    ids.append(row["id"])
+                return {"uploads": uploads, "ids": ids, "space_id": rows[0]["space_id"]}
+        except FileNotFoundError:
+            return None
 
     @staticmethod
     def clear_pending_uploads(project: str, upload_ids: list[int]) -> None:
@@ -5163,13 +6506,16 @@ class SQLiteStorage:
         if not db_path.exists():
             return
         with SQLiteStorage._get_process_lock(project):
-            with SQLiteStorage._get_connection(db_path) as conn:
-                placeholders = ",".join("?" * len(upload_ids))
-                conn.execute(
-                    f"DELETE FROM pending_uploads WHERE id IN ({placeholders})",
-                    upload_ids,
-                )
-                conn.commit()
+            try:
+                with SQLiteStorage._get_connection(db_path, must_exist=True) as conn:
+                    placeholders = ",".join("?" * len(upload_ids))
+                    conn.execute(
+                        f"DELETE FROM pending_uploads WHERE id IN ({placeholders})",
+                        upload_ids,
+                    )
+                    conn.commit()
+            except FileNotFoundError:
+                return
 
     @staticmethod
     def add_pending_upload(
@@ -5503,8 +6849,13 @@ class SQLiteStorage:
         db_path = SQLiteStorage.get_project_db_path(project)
         if not db_path.exists():
             return None
-        with SQLiteStorage._get_connection(db_path) as conn:
-            return SQLiteStorage._resolve_artifact_version_cursor(conn, name, spec)
+        try:
+            with SQLiteStorage._get_connection(
+                db_path, configure_pragmas=False, must_exist=True, read_only=True
+            ) as conn:
+                return SQLiteStorage._resolve_artifact_version_cursor(conn, name, spec)
+        except FileNotFoundError:
+            return None
 
     @staticmethod
     def _insert_run_artifact_link_cursor(
@@ -5783,8 +7134,13 @@ class SQLiteStorage:
         db_path = SQLiteStorage.get_project_db_path(project)
         if not db_path.exists():
             return None
-        with SQLiteStorage._get_connection(db_path) as conn:
-            return SQLiteStorage._get_artifact_manifest_cursor(conn, name, spec)
+        try:
+            with SQLiteStorage._get_connection(
+                db_path, configure_pragmas=False, must_exist=True, read_only=True
+            ) as conn:
+                return SQLiteStorage._get_artifact_manifest_cursor(conn, name, spec)
+        except FileNotFoundError:
+            return None
 
     @staticmethod
     def get_artifacts(project: str) -> list[dict]:
@@ -5827,137 +7183,143 @@ class SQLiteStorage:
         db_path = SQLiteStorage.get_project_db_path(project)
         if not db_path.exists():
             return empty
-        with SQLiteStorage._get_connection(db_path) as conn:
-            has_run_project = "run_project" in SQLiteStorage._table_columns(
-                conn, "run_artifact_links"
-            )
-            with_clause = ""
-            if not SQLiteStorage._supports_run_ids(conn):
-                name = run_name if run_name is not None else run_id
-                if name is None:
-                    return empty
-                where = "ral.run_name = ?"
-                params: tuple = (name,)
-            else:
-                identity = SQLiteStorage._resolve_run_identity(
-                    conn, run_name=run_name, run_id=run_id, table="run_artifact_links"
+        try:
+            with SQLiteStorage._get_connection(
+                db_path, configure_pragmas=False, must_exist=True, read_only=True
+            ) as conn:
+                has_run_project = "run_project" in SQLiteStorage._table_columns(
+                    conn, "run_artifact_links"
                 )
-                if identity is None:
-                    col, val = (
-                        ("run_id", run_id)
-                        if run_id is not None
-                        else ("run_name", run_name)
+                with_clause = ""
+                if not SQLiteStorage._supports_run_ids(conn):
+                    name = run_name if run_name is not None else run_id
+                    if name is None:
+                        return empty
+                    where = "ral.run_name = ?"
+                    params: tuple = (name,)
+                else:
+                    identity = SQLiteStorage._resolve_run_identity(
+                        conn,
+                        run_name=run_name,
+                        run_id=run_id,
+                        table="run_artifact_links",
                     )
-                else:
-                    col, val = identity
-                if val is None:
-                    return empty
-                where = f"ral.{col} = ?"
-                params = (val,)
-                if col == "run_id" and run_name is not None:
-                    records = SQLiteStorage._query_run_records(conn, project)
-                    same_name = [r["id"] for r in records if r["name"] == run_name]
-                    if same_name == [val]:
-                        with_clause = """
-                            WITH valid_run_ids AS (
-                                SELECT DISTINCT run_id
-                                FROM metrics
-                                WHERE run_id IS NOT NULL
-                                UNION
-                                SELECT DISTINCT l.run_id
-                                FROM run_artifact_links l
-                                WHERE l.run_id IS NOT NULL
-                                  AND l.run_name IS NOT NULL
-                                  AND l.run_name NOT IN (
-                                      SELECT run_name FROM metrics
-                                      WHERE run_name IS NOT NULL
-                                  )
-                                  AND NOT EXISTS (
-                                      SELECT 1 FROM metrics m
-                                      WHERE m.run_id = l.run_id
-                                  )
-                            )
-                        """
-                        where = """
-                            (ral.run_id = ? OR (
-                                ral.run_name = ? AND (
-                                    ral.run_id IS NULL OR NOT EXISTS (
-                                        SELECT 1 FROM valid_run_ids valid
-                                        WHERE valid.run_id = ral.run_id
-                                    )
+                    if identity is None:
+                        col, val = (
+                            ("run_id", run_id)
+                            if run_id is not None
+                            else ("run_name", run_name)
+                        )
+                    else:
+                        col, val = identity
+                    if val is None:
+                        return empty
+                    where = f"ral.{col} = ?"
+                    params = (val,)
+                    if col == "run_id" and run_name is not None:
+                        records = SQLiteStorage._query_run_records(conn, project)
+                        same_name = [r["id"] for r in records if r["name"] == run_name]
+                        if same_name == [val]:
+                            with_clause = """
+                                WITH valid_run_ids AS (
+                                    SELECT DISTINCT run_id
+                                    FROM metrics
+                                    WHERE run_id IS NOT NULL
+                                    UNION
+                                    SELECT DISTINCT l.run_id
+                                    FROM run_artifact_links l
+                                    WHERE l.run_id IS NOT NULL
+                                      AND l.run_name IS NOT NULL
+                                      AND l.run_name NOT IN (
+                                          SELECT run_name FROM metrics
+                                          WHERE run_name IS NOT NULL
+                                      )
+                                      AND NOT EXISTS (
+                                          SELECT 1 FROM metrics m
+                                          WHERE m.run_id = l.run_id
+                                      )
                                 )
-                            ))
-                        """
-                        params = (val, run_name)
-            if has_run_project:
-                where = (
-                    f"({where}) AND (ral.run_project IS NULL OR ral.run_project = ?)"
-                )
-                params = (*params, canonical_project_name(project))
-            cursor = conn.cursor()
-            try:
-                rows = cursor.execute(
-                    f"""{with_clause}
-                    SELECT ral.direction, MIN(ral.created_at) AS created_at,
-                           av.id AS version_id, av.version, av.size_bytes,
-                           a.name, a.type
-                    FROM run_artifact_links ral
-                    JOIN artifact_versions av ON av.id = ral.artifact_version_id
-                    JOIN artifacts a ON a.id = av.artifact_id
-                    WHERE {where}
-                    GROUP BY ral.direction, av.id
-                    ORDER BY created_at""",
-                    params,
-                ).fetchall()
-            except sqlite3.OperationalError:
-                return empty
-            result: dict[str, list[dict]] = {"input": [], "output": []}
-            for row in rows:
-                result[row["direction"]].append(
-                    {
-                        "version_id": int(row["version_id"]),
-                        "project": canonical_project_name(project),
-                        "name": row["name"],
-                        "type": row["type"],
-                        "version": int(row["version"]),
-                        "size_bytes": int(row["size_bytes"]),
-                        "created_at": row["created_at"],
-                    }
-                )
-            if SQLiteStorage._table_columns(conn, "external_run_artifact_links"):
-                if run_id is not None:
-                    external_where = "run_id = ?"
-                    external_params = (run_id,)
-                elif run_name is not None:
-                    external_where = "run_name = ?"
-                    external_params = (run_name,)
-                else:
-                    external_where = "0"
-                    external_params = ()
-                external_rows = conn.execute(
-                    f"""SELECT direction, MIN(created_at) AS created_at,
-                        source_project, source_version_id, source_artifact,
-                        source_type, source_version, source_size_bytes
-                    FROM external_run_artifact_links
-                    WHERE {external_where}
-                    GROUP BY direction, source_project, source_version_id
-                    ORDER BY created_at""",
-                    external_params,
-                ).fetchall()
-                for row in external_rows:
-                    if row["direction"] not in result:
-                        continue
+                            """
+                            where = """
+                                (ral.run_id = ? OR (
+                                    ral.run_name = ? AND (
+                                        ral.run_id IS NULL OR NOT EXISTS (
+                                            SELECT 1 FROM valid_run_ids valid
+                                            WHERE valid.run_id = ral.run_id
+                                        )
+                                    )
+                                ))
+                            """
+                            params = (val, run_name)
+                if has_run_project:
+                    where = f"({where}) AND (ral.run_project IS NULL OR ral.run_project = ?)"
+                    params = (*params, canonical_project_name(project))
+                cursor = conn.cursor()
+                try:
+                    rows = cursor.execute(
+                        f"""{with_clause}
+                        SELECT ral.direction, MIN(ral.created_at) AS created_at,
+                               av.id AS version_id, av.version, av.size_bytes,
+                               a.name, a.type
+                        FROM run_artifact_links ral
+                        JOIN artifact_versions av ON av.id = ral.artifact_version_id
+                        JOIN artifacts a ON a.id = av.artifact_id
+                        WHERE {where}
+                        GROUP BY ral.direction, av.id
+                        ORDER BY created_at""",
+                        params,
+                    ).fetchall()
+                except sqlite3.OperationalError:
+                    return empty
+                result: dict[str, list[dict]] = {"input": [], "output": []}
+                for row in rows:
                     result[row["direction"]].append(
                         {
-                            "version_id": int(row["source_version_id"]),
-                            "project": row["source_project"],
-                            "name": row["source_artifact"],
-                            "type": row["source_type"],
-                            "version": int(row["source_version"]),
-                            "size_bytes": int(row["source_size_bytes"]),
+                            "version_id": int(row["version_id"]),
+                            "project": canonical_project_name(project),
+                            "name": row["name"],
+                            "type": row["type"],
+                            "version": int(row["version"]),
+                            "size_bytes": int(row["size_bytes"]),
                             "created_at": row["created_at"],
                         }
                     )
+                if SQLiteStorage._table_columns(conn, "external_run_artifact_links"):
+                    if run_id is not None:
+                        external_where = "run_id = ?"
+                        external_params = (run_id,)
+                    elif run_name is not None:
+                        external_where = "run_name = ?"
+                        external_params = (run_name,)
+                    else:
+                        external_where = "0"
+                        external_params = ()
+                    external_rows = conn.execute(
+                        f"""SELECT direction, MIN(created_at) AS created_at,
+                            source_project, source_version_id, source_artifact,
+                            source_type, source_version, source_size_bytes
+                        FROM external_run_artifact_links
+                        WHERE {external_where}
+                        GROUP BY direction, source_project, source_version_id
+                        ORDER BY created_at""",
+                        external_params,
+                    ).fetchall()
+                    for row in external_rows:
+                        if row["direction"] not in result:
+                            continue
+                        result[row["direction"]].append(
+                            {
+                                "version_id": int(row["source_version_id"]),
+                                "project": row["source_project"],
+                                "name": row["source_artifact"],
+                                "type": row["source_type"],
+                                "version": int(row["source_version"]),
+                                "size_bytes": int(row["source_size_bytes"]),
+                                "created_at": row["created_at"],
+                            }
+                        )
+        except FileNotFoundError:
+            return empty
         for direction in ("input", "output"):
             result[direction].sort(key=lambda item: item["created_at"] or "")
         return result
@@ -6038,88 +7400,93 @@ class SQLiteStorage:
         db_path = SQLiteStorage.get_project_db_path(project)
         if not db_path.exists():
             return []
-        with SQLiteStorage._get_connection(db_path) as conn:
-            target_project = canonical_project_name(project)
-            has_run_project = "run_project" in SQLiteStorage._table_columns(
-                conn, "run_artifact_links"
-            )
-            local_scope = (
-                "WHERE run_project IS NULL OR run_project = ?"
-                if has_run_project
-                else ""
-            )
-            local_params = (target_project,) if has_run_project else ()
-            try:
-                rows = conn.execute(
-                    """SELECT DISTINCT run_id, run_name,
-                        artifact_version_id, direction
-                    FROM run_artifact_links """
-                    + local_scope,
-                    local_params,
-                ).fetchall()
-            except sqlite3.OperationalError:
-                return []
-            normalized_rows = [
-                {
-                    "run_id": row["run_id"],
-                    "run_name": row["run_name"],
-                    "artifact_version_id": row["artifact_version_id"],
-                    "artifact_project": target_project,
-                    "direction": row["direction"],
-                }
-                for row in rows
-            ]
-            if SQLiteStorage._table_columns(conn, "external_run_artifact_links"):
-                external_rows = conn.execute(
-                    """SELECT DISTINCT run_id, run_name, source_project,
-                        source_version_id, direction
-                    FROM external_run_artifact_links"""
-                ).fetchall()
-                normalized_rows.extend(
+        try:
+            with SQLiteStorage._get_connection(
+                db_path, configure_pragmas=False, must_exist=True, read_only=True
+            ) as conn:
+                target_project = canonical_project_name(project)
+                has_run_project = "run_project" in SQLiteStorage._table_columns(
+                    conn, "run_artifact_links"
+                )
+                local_scope = (
+                    "WHERE run_project IS NULL OR run_project = ?"
+                    if has_run_project
+                    else ""
+                )
+                local_params = (target_project,) if has_run_project else ()
+                try:
+                    rows = conn.execute(
+                        """SELECT DISTINCT run_id, run_name,
+                            artifact_version_id, direction
+                        FROM run_artifact_links """
+                        + local_scope,
+                        local_params,
+                    ).fetchall()
+                except sqlite3.OperationalError:
+                    return []
+                normalized_rows = [
                     {
                         "run_id": row["run_id"],
                         "run_name": row["run_name"],
-                        "artifact_version_id": row["source_version_id"],
-                        "artifact_project": row["source_project"],
+                        "artifact_version_id": row["artifact_version_id"],
+                        "artifact_project": target_project,
                         "direction": row["direction"],
                     }
-                    for row in external_rows
+                    for row in rows
+                ]
+                if SQLiteStorage._table_columns(conn, "external_run_artifact_links"):
+                    external_rows = conn.execute(
+                        """SELECT DISTINCT run_id, run_name, source_project,
+                            source_version_id, direction
+                        FROM external_run_artifact_links"""
+                    ).fetchall()
+                    normalized_rows.extend(
+                        {
+                            "run_id": row["run_id"],
+                            "run_name": row["run_name"],
+                            "artifact_version_id": row["source_version_id"],
+                            "artifact_project": row["source_project"],
+                            "direction": row["direction"],
+                        }
+                        for row in external_rows
+                    )
+                legacy_metrics, record_ids, ids_by_name = (
+                    SQLiteStorage._link_run_identity_maps(
+                        conn,
+                        {(row["run_id"], row["run_name"]) for row in normalized_rows},
+                    )
                 )
-            legacy_metrics, record_ids, ids_by_name = (
-                SQLiteStorage._link_run_identity_maps(
-                    conn,
-                    {(row["run_id"], row["run_name"]) for row in normalized_rows},
-                )
-            )
-            counts: dict[tuple, dict] = {}
-            links_by_key: dict[tuple, set] = {}
-            for row in normalized_rows:
-                run_name = row["run_name"]
-                run_id = SQLiteStorage._canonical_link_run_id(
-                    row["run_id"], run_name, legacy_metrics, record_ids, ids_by_name
-                )
-                key = (run_id, run_name)
-                entry = counts.setdefault(
-                    key,
-                    {
-                        "run_id": run_id,
-                        "run_name": run_name,
-                        "input": 0,
-                        "output": 0,
-                    },
-                )
-                link = (
-                    row["artifact_project"],
-                    row["artifact_version_id"],
-                    row["direction"],
-                )
-                seen = links_by_key.setdefault(key, set())
-                if link in seen:
-                    continue
-                seen.add(link)
-                if row["direction"] in ("input", "output"):
-                    entry[row["direction"]] += 1
-            return list(counts.values())
+                counts: dict[tuple, dict] = {}
+                links_by_key: dict[tuple, set] = {}
+                for row in normalized_rows:
+                    run_name = row["run_name"]
+                    run_id = SQLiteStorage._canonical_link_run_id(
+                        row["run_id"], run_name, legacy_metrics, record_ids, ids_by_name
+                    )
+                    key = (run_id, run_name)
+                    entry = counts.setdefault(
+                        key,
+                        {
+                            "run_id": run_id,
+                            "run_name": run_name,
+                            "input": 0,
+                            "output": 0,
+                        },
+                    )
+                    link = (
+                        row["artifact_project"],
+                        row["artifact_version_id"],
+                        row["direction"],
+                    )
+                    seen = links_by_key.setdefault(key, set())
+                    if link in seen:
+                        continue
+                    seen.add(link)
+                    if row["direction"] in ("input", "output"):
+                        entry[row["direction"]] += 1
+                return list(counts.values())
+        except FileNotFoundError:
+            return []
 
     @staticmethod
     def get_artifact_consumers(project: str, version_id: int) -> list[dict]:
@@ -6130,33 +7497,38 @@ class SQLiteStorage:
         db_path = SQLiteStorage.get_project_db_path(project)
         if not db_path.exists():
             return []
-        with SQLiteStorage._get_connection(db_path) as conn:
-            run_project_expr = (
-                "run_project"
-                if "run_project"
-                in SQLiteStorage._table_columns(conn, "run_artifact_links")
-                else "NULL"
-            )
-            try:
-                rows = conn.execute(
-                    f"""SELECT run_name, run_id,
-                        {run_project_expr} AS run_project, created_at
-                    FROM run_artifact_links
-                    WHERE artifact_version_id = ? AND direction = 'input'
-                    ORDER BY created_at""",
-                    (version_id,),
-                ).fetchall()
-            except sqlite3.OperationalError:
-                return []
-            return [
-                {
-                    "run_name": r["run_name"],
-                    "run_id": r["run_id"],
-                    "project": r["run_project"] or canonical_project_name(project),
-                    "created_at": r["created_at"],
-                }
-                for r in rows
-            ]
+        try:
+            with SQLiteStorage._get_connection(
+                db_path, configure_pragmas=False, must_exist=True, read_only=True
+            ) as conn:
+                run_project_expr = (
+                    "run_project"
+                    if "run_project"
+                    in SQLiteStorage._table_columns(conn, "run_artifact_links")
+                    else "NULL"
+                )
+                try:
+                    rows = conn.execute(
+                        f"""SELECT run_name, run_id,
+                            {run_project_expr} AS run_project, created_at
+                        FROM run_artifact_links
+                        WHERE artifact_version_id = ? AND direction = 'input'
+                        ORDER BY created_at""",
+                        (version_id,),
+                    ).fetchall()
+                except sqlite3.OperationalError:
+                    return []
+                return [
+                    {
+                        "run_name": r["run_name"],
+                        "run_id": r["run_id"],
+                        "project": r["run_project"] or canonical_project_name(project),
+                        "created_at": r["created_at"],
+                    }
+                    for r in rows
+                ]
+        except FileNotFoundError:
+            return []
 
     @staticmethod
     def get_artifact_lineage(project: str, version_id: int) -> dict:
@@ -6176,320 +7548,337 @@ class SQLiteStorage:
         db_path = SQLiteStorage.get_project_db_path(project)
         if not db_path.exists():
             return empty
-        with SQLiteStorage._get_connection(db_path) as conn:
-            lineage_run_project_expr = (
-                "run_project"
-                if "run_project"
-                in SQLiteStorage._table_columns(conn, "run_artifact_links")
-                else "NULL"
-            )
-            truncated = False
-            row_budget_hit = False
-            link_rows_read = 0
-            links_available = True
-            node_ids = {focus}
-            edge_meta: dict[tuple[str, str, str], str] = {}
-            run_meta: dict[str, dict] = {}
+        try:
+            with SQLiteStorage._get_connection(
+                db_path, configure_pragmas=False, must_exist=True, read_only=True
+            ) as conn:
+                lineage_run_project_expr = (
+                    "run_project"
+                    if "run_project"
+                    in SQLiteStorage._table_columns(conn, "run_artifact_links")
+                    else "NULL"
+                )
+                truncated = False
+                row_budget_hit = False
+                link_rows_read = 0
+                links_available = True
+                node_ids = {focus}
+                edge_meta: dict[tuple[str, str, str], str] = {}
+                run_meta: dict[str, dict] = {}
 
-            def query_links(where: str, params: list) -> list[sqlite3.Row]:
-                nonlocal truncated
-                nonlocal row_budget_hit
-                nonlocal link_rows_read
-                nonlocal links_available
-                if not links_available or row_budget_hit:
-                    return []
-                remaining = _MAX_LINEAGE_LINK_ROWS - link_rows_read
-                if remaining <= 0:
-                    truncated = True
-                    row_budget_hit = True
-                    return []
+                def query_links(where: str, params: list) -> list[sqlite3.Row]:
+                    nonlocal truncated
+                    nonlocal row_budget_hit
+                    nonlocal link_rows_read
+                    nonlocal links_available
+                    if not links_available or row_budget_hit:
+                        return []
+                    remaining = _MAX_LINEAGE_LINK_ROWS - link_rows_read
+                    if remaining <= 0:
+                        truncated = True
+                        row_budget_hit = True
+                        return []
+                    try:
+                        rows = conn.execute(
+                            f"""SELECT id, run_id, run_name,
+                                {lineage_run_project_expr} AS run_project,
+                                artifact_version_id,
+                                direction, created_at
+                            FROM run_artifact_links
+                            WHERE direction IN ('input', 'output') AND ({where})
+                            ORDER BY id
+                            LIMIT ?""",
+                            (*params, remaining + 1),
+                        ).fetchall()
+                    except sqlite3.OperationalError:
+                        links_available = False
+                        return []
+                    if len(rows) > remaining:
+                        rows = rows[:remaining]
+                        truncated = True
+                        row_budget_hit = True
+                    link_rows_read += len(rows)
+                    return rows
+
+                def links_for_versions(version_ids: set[int]) -> list[sqlite3.Row]:
+                    rows = []
+                    values = sorted(version_ids)
+                    for start in range(0, len(values), _SQL_IN_CHUNK):
+                        chunk = values[start : start + _SQL_IN_CHUNK]
+                        placeholders = ",".join("?" * len(chunk))
+                        rows.extend(
+                            query_links(
+                                f"artifact_version_id IN ({placeholders})", chunk
+                            )
+                        )
+                        if row_budget_hit:
+                            break
+                    return rows
+
+                def links_for_run_identities(
+                    identities: set[tuple],
+                ) -> list[sqlite3.Row]:
+                    """Fetch rows that could fold into the frontier run identities.
+
+                    Both columns are queried because an orphaned id can fold into a
+                    same-name run record and a renamed run can retain the same id.
+                    The paired indexes keep both sides of the OR bounded to the
+                    requested frontier.
+                    """
+                    ids = sorted(
+                        {run_id for run_id, _ in identities if run_id is not None}
+                    )
+                    names = sorted(
+                        {run_name for _, run_name in identities if run_name is not None}
+                    )
+                    include_null_identity = (None, None) in identities
+                    chunk_size = max(1, _SQL_IN_CHUNK // 2)
+                    value_count = max(
+                        len(ids), len(names), 1 if include_null_identity else 0
+                    )
+                    rows = []
+                    for start in range(0, value_count, chunk_size):
+                        id_chunk = ids[start : start + chunk_size]
+                        name_chunk = names[start : start + chunk_size]
+                        clauses = []
+                        params = []
+                        if id_chunk:
+                            clauses.append(
+                                f"run_id IN ({','.join('?' * len(id_chunk))})"
+                            )
+                            params.extend(id_chunk)
+                        if name_chunk:
+                            clauses.append(
+                                f"run_name IN ({','.join('?' * len(name_chunk))})"
+                            )
+                            params.extend(name_chunk)
+                        if start == 0 and include_null_identity:
+                            clauses.append("(run_id IS NULL AND run_name IS NULL)")
+                        if not clauses:
+                            continue
+                        rows.extend(query_links(" OR ".join(clauses), params))
+                        if row_budget_hit:
+                            break
+                    return rows
+
+                def identity_maps(rows: list[sqlite3.Row]):
+                    return SQLiteStorage._link_run_identity_maps(
+                        conn, {(row["run_id"], row["run_name"]) for row in rows}
+                    )
+
+                def canonical_run(row, maps) -> tuple[str, str | None]:
+                    legacy_metrics, record_ids, ids_by_name = maps
+                    run_id = SQLiteStorage._canonical_link_run_id(
+                        row["run_id"],
+                        row["run_name"],
+                        legacy_metrics,
+                        record_ids,
+                        ids_by_name,
+                    )
+                    run_key = (
+                        f"run:{run_id}"
+                        if run_id is not None
+                        else f"run:name:{row['run_name']}"
+                    )
+                    return run_key, run_id
+
+                artifact_frontier = {version_id}
+                expanded_artifacts = set()
+                expanded_runs = set()
+                stop_traversal = False
+
+                while artifact_frontier and not stop_traversal:
+                    artifact_frontier -= expanded_artifacts
+                    if not artifact_frontier:
+                        break
+                    expanded_artifacts.update(artifact_frontier)
+                    artifact_rows = links_for_versions(artifact_frontier)
+                    if not artifact_rows:
+                        break
+
+                    preliminary_maps = identity_maps(artifact_rows)
+                    seed_rows = []
+                    for row in artifact_rows:
+                        run_key, _ = canonical_run(row, preliminary_maps)
+                        if run_key not in expanded_runs:
+                            seed_rows.append(row)
+                    if not seed_rows:
+                        artifact_frontier = set()
+                        continue
+
+                    seed_identities = {
+                        (row["run_id"], row["run_name"]) for row in seed_rows
+                    }
+                    run_rows = (
+                        []
+                        if row_budget_hit
+                        else links_for_run_identities(seed_identities)
+                    )
+                    stage_by_id = {
+                        int(row["id"]): row for row in (*artifact_rows, *run_rows)
+                    }
+                    stage_rows = list(stage_by_id.values())
+                    maps = identity_maps(stage_rows)
+                    allowed_runs = {
+                        canonical_run(row, maps)[0] for row in seed_rows
+                    } - expanded_runs
+                    expanded_runs.update(allowed_runs)
+
+                    next_artifacts = set()
+                    ordered_rows = sorted(
+                        stage_rows, key=lambda row: (row["created_at"] or "", row["id"])
+                    )
+                    for row in ordered_rows:
+                        run_key, run_id = canonical_run(row, maps)
+                        if run_key not in allowed_runs:
+                            continue
+                        art_id = int(row["artifact_version_id"])
+                        art_key = f"art:{art_id}"
+                        new_node_ids = {
+                            candidate
+                            for candidate in (run_key, art_key)
+                            if candidate not in node_ids
+                        }
+                        if len(node_ids) + len(new_node_ids) > _MAX_LINEAGE_NODES:
+                            truncated = True
+                            stop_traversal = True
+                            break
+
+                        if row["direction"] == "output":
+                            source, target = run_key, art_key
+                        else:
+                            source, target = art_key, run_key
+                        edge_key = (source, target, row["direction"])
+                        if (
+                            edge_key not in edge_meta
+                            and len(edge_meta) >= _MAX_LINEAGE_EDGES
+                        ):
+                            truncated = True
+                            stop_traversal = True
+                            break
+
+                        node_ids.update(new_node_ids)
+                        if art_id not in expanded_artifacts:
+                            next_artifacts.add(art_id)
+
+                        current_meta = run_meta.get(run_key)
+                        if current_meta is None or (row["created_at"] or "") < (
+                            current_meta["created_at"] or ""
+                        ):
+                            run_meta[run_key] = {
+                                "run_id": run_id,
+                                "run_name": row["run_name"],
+                                "project": row["run_project"]
+                                or canonical_project_name(project),
+                                "created_at": row["created_at"],
+                            }
+                        created_at = edge_meta.get(edge_key)
+                        if created_at is None or (row["created_at"] or "") < (
+                            created_at or ""
+                        ):
+                            edge_meta[edge_key] = row["created_at"]
+
+                    artifact_frontier = next_artifacts
+                    if row_budget_hit:
+                        stop_traversal = True
+
+                version_ids = sorted(
+                    int(node_id[4:])
+                    for node_id in node_ids
+                    if node_id.startswith("art:")
+                )
+                placeholders = ",".join("?" * len(version_ids))
                 try:
-                    rows = conn.execute(
-                        f"""SELECT id, run_id, run_name,
-                            {lineage_run_project_expr} AS run_project,
-                            artifact_version_id,
-                            direction, created_at
-                        FROM run_artifact_links
-                        WHERE direction IN ('input', 'output') AND ({where})
-                        ORDER BY id
-                        LIMIT ?""",
-                        (*params, remaining + 1),
+                    version_rows = conn.execute(
+                        f"""SELECT av.id, av.version, av.size_bytes, av.created_at,
+                            av.producer_run_id, av.producer_run_name,
+                            json_array_length(av.manifest) AS num_files,
+                            a.name, a.type
+                        FROM artifact_versions av
+                        JOIN artifacts a ON a.id = av.artifact_id
+                        WHERE av.id IN ({placeholders})""",
+                        version_ids,
+                    ).fetchall()
+                    alias_rows = conn.execute(
+                        f"""SELECT artifact_version_id, alias FROM artifact_aliases
+                        WHERE artifact_version_id IN ({placeholders})
+                        ORDER BY alias""",
+                        version_ids,
                     ).fetchall()
                 except sqlite3.OperationalError:
-                    links_available = False
-                    return []
-                if len(rows) > remaining:
-                    rows = rows[:remaining]
-                    truncated = True
-                    row_budget_hit = True
-                link_rows_read += len(rows)
-                return rows
+                    return empty
 
-            def links_for_versions(version_ids: set[int]) -> list[sqlite3.Row]:
-                rows = []
-                values = sorted(version_ids)
-                for start in range(0, len(values), _SQL_IN_CHUNK):
-                    chunk = values[start : start + _SQL_IN_CHUNK]
-                    placeholders = ",".join("?" * len(chunk))
-                    rows.extend(
-                        query_links(f"artifact_version_id IN ({placeholders})", chunk)
-                    )
-                    if row_budget_hit:
-                        break
-                return rows
+                aliases_by_version: dict[int, list[str]] = {}
+                for row in alias_rows:
+                    aliases_by_version.setdefault(
+                        int(row["artifact_version_id"]), []
+                    ).append(row["alias"])
 
-            def links_for_run_identities(identities: set[tuple]) -> list[sqlite3.Row]:
-                """Fetch rows that could fold into the frontier run identities.
+                hydrated = {int(row["id"]) for row in version_rows}
+                if version_id not in hydrated:
+                    return empty
+                run_keys = set(run_meta) & node_ids
+                node_ids = {f"art:{v}" for v in hydrated} | run_keys
 
-                Both columns are queried because an orphaned id can fold into a
-                same-name run record and a renamed run can retain the same id.
-                The paired indexes keep both sides of the OR bounded to the
-                requested frontier.
-                """
-                ids = sorted({run_id for run_id, _ in identities if run_id is not None})
-                names = sorted(
-                    {run_name for _, run_name in identities if run_name is not None}
-                )
-                include_null_identity = (None, None) in identities
-                chunk_size = max(1, _SQL_IN_CHUNK // 2)
-                value_count = max(
-                    len(ids), len(names), 1 if include_null_identity else 0
-                )
-                rows = []
-                for start in range(0, value_count, chunk_size):
-                    id_chunk = ids[start : start + chunk_size]
-                    name_chunk = names[start : start + chunk_size]
-                    clauses = []
-                    params = []
-                    if id_chunk:
-                        clauses.append(f"run_id IN ({','.join('?' * len(id_chunk))})")
-                        params.extend(id_chunk)
-                    if name_chunk:
-                        clauses.append(
-                            f"run_name IN ({','.join('?' * len(name_chunk))})"
-                        )
-                        params.extend(name_chunk)
-                    if start == 0 and include_null_identity:
-                        clauses.append("(run_id IS NULL AND run_name IS NULL)")
-                    if not clauses:
-                        continue
-                    rows.extend(query_links(" OR ".join(clauses), params))
-                    if row_budget_hit:
-                        break
-                return rows
-
-            def identity_maps(rows: list[sqlite3.Row]):
-                return SQLiteStorage._link_run_identity_maps(
-                    conn, {(row["run_id"], row["run_name"]) for row in rows}
-                )
-
-            def canonical_run(row, maps) -> tuple[str, str | None]:
-                legacy_metrics, record_ids, ids_by_name = maps
-                run_id = SQLiteStorage._canonical_link_run_id(
-                    row["run_id"],
-                    row["run_name"],
-                    legacy_metrics,
-                    record_ids,
-                    ids_by_name,
-                )
-                run_key = (
-                    f"run:{run_id}"
-                    if run_id is not None
-                    else f"run:name:{row['run_name']}"
-                )
-                return run_key, run_id
-
-            artifact_frontier = {version_id}
-            expanded_artifacts = set()
-            expanded_runs = set()
-            stop_traversal = False
-
-            while artifact_frontier and not stop_traversal:
-                artifact_frontier -= expanded_artifacts
-                if not artifact_frontier:
-                    break
-                expanded_artifacts.update(artifact_frontier)
-                artifact_rows = links_for_versions(artifact_frontier)
-                if not artifact_rows:
-                    break
-
-                preliminary_maps = identity_maps(artifact_rows)
-                seed_rows = []
-                for row in artifact_rows:
-                    run_key, _ = canonical_run(row, preliminary_maps)
-                    if run_key not in expanded_runs:
-                        seed_rows.append(row)
-                if not seed_rows:
-                    artifact_frontier = set()
-                    continue
-
-                seed_identities = {
-                    (row["run_id"], row["run_name"]) for row in seed_rows
-                }
-                run_rows = (
-                    [] if row_budget_hit else links_for_run_identities(seed_identities)
-                )
-                stage_by_id = {
-                    int(row["id"]): row for row in (*artifact_rows, *run_rows)
-                }
-                stage_rows = list(stage_by_id.values())
-                maps = identity_maps(stage_rows)
-                allowed_runs = {
-                    canonical_run(row, maps)[0] for row in seed_rows
-                } - expanded_runs
-                expanded_runs.update(allowed_runs)
-
-                next_artifacts = set()
-                ordered_rows = sorted(
-                    stage_rows, key=lambda row: (row["created_at"] or "", row["id"])
-                )
-                for row in ordered_rows:
-                    run_key, run_id = canonical_run(row, maps)
-                    if run_key not in allowed_runs:
-                        continue
-                    art_id = int(row["artifact_version_id"])
-                    art_key = f"art:{art_id}"
-                    new_node_ids = {
-                        candidate
-                        for candidate in (run_key, art_key)
-                        if candidate not in node_ids
-                    }
-                    if len(node_ids) + len(new_node_ids) > _MAX_LINEAGE_NODES:
-                        truncated = True
-                        stop_traversal = True
-                        break
-
-                    if row["direction"] == "output":
-                        source, target = run_key, art_key
-                    else:
-                        source, target = art_key, run_key
-                    edge_key = (source, target, row["direction"])
-                    if (
-                        edge_key not in edge_meta
-                        and len(edge_meta) >= _MAX_LINEAGE_EDGES
-                    ):
-                        truncated = True
-                        stop_traversal = True
-                        break
-
-                    node_ids.update(new_node_ids)
-                    if art_id not in expanded_artifacts:
-                        next_artifacts.add(art_id)
-
-                    current_meta = run_meta.get(run_key)
-                    if current_meta is None or (row["created_at"] or "") < (
-                        current_meta["created_at"] or ""
-                    ):
-                        run_meta[run_key] = {
-                            "run_id": run_id,
-                            "run_name": row["run_name"],
-                            "project": row["run_project"]
-                            or canonical_project_name(project),
+                nodes = []
+                for row in sorted(version_rows, key=lambda r: int(r["id"])):
+                    vid = int(row["id"])
+                    nodes.append(
+                        {
+                            "id": f"art:{vid}",
+                            "kind": "artifact",
+                            "version_id": vid,
+                            "artifact_name": row["name"],
+                            "artifact_type": row["type"],
+                            "version": int(row["version"]),
+                            "aliases": aliases_by_version.get(vid, []),
+                            "size_bytes": int(row["size_bytes"]),
+                            "num_files": int(row["num_files"]),
                             "created_at": row["created_at"],
+                            "producer_run_id": row["producer_run_id"],
+                            "producer_run_name": row["producer_run_name"],
                         }
-                    created_at = edge_meta.get(edge_key)
-                    if created_at is None or (row["created_at"] or "") < (
-                        created_at or ""
-                    ):
-                        edge_meta[edge_key] = row["created_at"]
-
-                artifact_frontier = next_artifacts
-                if row_budget_hit:
-                    stop_traversal = True
-
-            version_ids = sorted(
-                int(node_id[4:]) for node_id in node_ids if node_id.startswith("art:")
-            )
-            placeholders = ",".join("?" * len(version_ids))
-            try:
-                version_rows = conn.execute(
-                    f"""SELECT av.id, av.version, av.size_bytes, av.created_at,
-                        av.producer_run_id, av.producer_run_name,
-                        json_array_length(av.manifest) AS num_files,
-                        a.name, a.type
-                    FROM artifact_versions av
-                    JOIN artifacts a ON a.id = av.artifact_id
-                    WHERE av.id IN ({placeholders})""",
-                    version_ids,
-                ).fetchall()
-                alias_rows = conn.execute(
-                    f"""SELECT artifact_version_id, alias FROM artifact_aliases
-                    WHERE artifact_version_id IN ({placeholders})
-                    ORDER BY alias""",
-                    version_ids,
-                ).fetchall()
-            except sqlite3.OperationalError:
-                return empty
-
-            aliases_by_version: dict[int, list[str]] = {}
-            for row in alias_rows:
-                aliases_by_version.setdefault(
-                    int(row["artifact_version_id"]), []
-                ).append(row["alias"])
-
-            hydrated = {int(row["id"]) for row in version_rows}
-            if version_id not in hydrated:
-                return empty
-            run_keys = set(run_meta) & node_ids
-            node_ids = {f"art:{v}" for v in hydrated} | run_keys
-
-            nodes = []
-            for row in sorted(version_rows, key=lambda r: int(r["id"])):
-                vid = int(row["id"])
-                nodes.append(
-                    {
-                        "id": f"art:{vid}",
-                        "kind": "artifact",
-                        "version_id": vid,
-                        "artifact_name": row["name"],
-                        "artifact_type": row["type"],
-                        "version": int(row["version"]),
-                        "aliases": aliases_by_version.get(vid, []),
-                        "size_bytes": int(row["size_bytes"]),
-                        "num_files": int(row["num_files"]),
-                        "created_at": row["created_at"],
-                        "producer_run_id": row["producer_run_id"],
-                        "producer_run_name": row["producer_run_name"],
+                    )
+                for run_key in sorted(run_keys):
+                    meta = run_meta[run_key]
+                    node = {
+                        "id": run_key,
+                        "kind": "run",
+                        "run_id": meta["run_id"],
+                        "run_name": meta["run_name"],
+                        "created_at": meta["created_at"],
                     }
-                )
-            for run_key in sorted(run_keys):
-                meta = run_meta[run_key]
-                node = {
-                    "id": run_key,
-                    "kind": "run",
-                    "run_id": meta["run_id"],
-                    "run_name": meta["run_name"],
-                    "created_at": meta["created_at"],
-                }
-                if meta["project"] != canonical_project_name(project):
-                    node["project"] = meta["project"]
-                nodes.append(node)
+                    if meta["project"] != canonical_project_name(project):
+                        node["project"] = meta["project"]
+                    nodes.append(node)
 
-            edges = [
-                {
-                    "source": source,
-                    "target": target,
-                    "direction": direction,
-                    "created_at": created_at,
-                }
-                for (source, target, direction), created_at in sorted(
-                    edge_meta.items(),
-                    key=lambda item: (
-                        item[1] or "",
-                        item[0][0],
-                        item[0][1],
-                        item[0][2],
-                    ),
-                )
-                if source in node_ids and target in node_ids
-            ]
+                edges = [
+                    {
+                        "source": source,
+                        "target": target,
+                        "direction": direction,
+                        "created_at": created_at,
+                    }
+                    for (source, target, direction), created_at in sorted(
+                        edge_meta.items(),
+                        key=lambda item: (
+                            item[1] or "",
+                            item[0][0],
+                            item[0][1],
+                            item[0][2],
+                        ),
+                    )
+                    if source in node_ids and target in node_ids
+                ]
 
-            return {
-                "focus": focus,
-                "truncated": truncated,
-                "nodes": nodes,
-                "edges": edges,
-            }
+                return {
+                    "focus": focus,
+                    "truncated": truncated,
+                    "nodes": nodes,
+                    "edges": edges,
+                }
+        except FileNotFoundError:
+            return empty
 
     @staticmethod
     def list_artifacts(project: str) -> list[dict]:
@@ -6502,60 +7891,67 @@ class SQLiteStorage:
         db_path = SQLiteStorage.get_project_db_path(project)
         if not db_path.exists():
             return []
-        with SQLiteStorage._get_connection(db_path) as conn:
-            cursor = conn.cursor()
-            try:
-                artifact_rows = cursor.execute(
-                    """SELECT id, name, type, description, created_at
-                    FROM artifacts ORDER BY type, name"""
-                ).fetchall()
-                version_rows = cursor.execute(
-                    """SELECT id, artifact_id, version,
-                           json_array_length(manifest) AS num_files,
-                           size_bytes, created_at
-                    FROM artifact_versions
-                    ORDER BY artifact_id, version DESC"""
-                ).fetchall()
-                alias_rows = cursor.execute(
-                    "SELECT alias, artifact_version_id FROM artifact_aliases"
-                ).fetchall()
-            except sqlite3.OperationalError:
-                return []
+        try:
+            with SQLiteStorage._get_connection(
+                db_path, configure_pragmas=False, must_exist=True, read_only=True
+            ) as conn:
+                cursor = conn.cursor()
+                try:
+                    artifact_rows = cursor.execute(
+                        """SELECT id, name, type, description, created_at
+                        FROM artifacts ORDER BY type, name"""
+                    ).fetchall()
+                    version_rows = cursor.execute(
+                        """SELECT id, artifact_id, version,
+                               json_array_length(manifest) AS num_files,
+                               size_bytes, created_at
+                        FROM artifact_versions
+                        ORDER BY artifact_id, version DESC"""
+                    ).fetchall()
+                    alias_rows = cursor.execute(
+                        "SELECT alias, artifact_version_id FROM artifact_aliases"
+                    ).fetchall()
+                except sqlite3.OperationalError:
+                    return []
 
-            aliases_by_version: dict[int, list[str]] = {}
-            for row in alias_rows:
-                aliases_by_version.setdefault(
-                    int(row["artifact_version_id"]), []
-                ).append(row["alias"])
+                aliases_by_version: dict[int, list[str]] = {}
+                for row in alias_rows:
+                    aliases_by_version.setdefault(
+                        int(row["artifact_version_id"]), []
+                    ).append(row["alias"])
 
-            versions_by_artifact: dict[int, list[dict]] = {}
-            for row in version_rows:
-                versions_by_artifact.setdefault(int(row["artifact_id"]), []).append(
-                    {
-                        "version_id": int(row["id"]),
-                        "version": int(row["version"]),
-                        "aliases": aliases_by_version.get(int(row["id"]), []),
-                        "size_bytes": int(row["size_bytes"]),
-                        "num_files": int(row["num_files"]),
-                        "created_at": row["created_at"],
-                    }
-                )
+                versions_by_artifact: dict[int, list[dict]] = {}
+                for row in version_rows:
+                    versions_by_artifact.setdefault(int(row["artifact_id"]), []).append(
+                        {
+                            "version_id": int(row["id"]),
+                            "version": int(row["version"]),
+                            "aliases": aliases_by_version.get(int(row["id"]), []),
+                            "size_bytes": int(row["size_bytes"]),
+                            "num_files": int(row["num_files"]),
+                            "created_at": row["created_at"],
+                        }
+                    )
 
-            result = []
-            for art in artifact_rows:
-                versions = versions_by_artifact.get(int(art["id"]), [])
-                result.append(
-                    {
-                        "name": art["name"],
-                        "type": art["type"],
-                        "description": art["description"],
-                        "created_at": art["created_at"],
-                        "num_versions": len(versions),
-                        "latest_version": versions[0]["version"] if versions else None,
-                        "versions": versions,
-                    }
-                )
-            return result
+                result = []
+                for art in artifact_rows:
+                    versions = versions_by_artifact.get(int(art["id"]), [])
+                    result.append(
+                        {
+                            "name": art["name"],
+                            "type": art["type"],
+                            "description": art["description"],
+                            "created_at": art["created_at"],
+                            "num_versions": len(versions),
+                            "latest_version": versions[0]["version"]
+                            if versions
+                            else None,
+                            "versions": versions,
+                        }
+                    )
+                return result
+        except FileNotFoundError:
+            return []
 
     @staticmethod
     def enqueue_artifact_blob_uploads(
@@ -6641,35 +8037,42 @@ class SQLiteStorage:
         if not db_path.exists():
             return []
         extra_cols = ", ".join(extra_fields) + ", " if extra_fields else ""
-        with SQLiteStorage._get_connection(db_path) as conn:
-            cursor = conn.cursor()
-            try:
-                run_id_col = (
-                    "run_id, " if SQLiteStorage._supports_run_ids(conn, table) else ""
-                )
-                cursor.execute(
-                    f"""SELECT timestamp, {run_id_col}run_name, {extra_cols}metrics, log_id
-                    FROM {table} ORDER BY {order_by}"""
-                )
-            except sqlite3.OperationalError:
-                return []
-            rows = cursor.fetchall()
-            results = []
-            for row in rows:
-                metrics = deserialize_values(orjson.loads(row["metrics"]))
-                entry = {
-                    "project": project,
-                    "run": row["run_name"],
-                    "run_id": row["run_name"],
-                    "metrics": metrics,
-                    "timestamp": row["timestamp"],
-                    "log_id": row["log_id"],
-                }
-                if "run_id" in row.keys():
-                    entry["run_id"] = row["run_id"]
-                for field in extra_fields or []:
-                    entry[field] = row[field]
-                if include_config:
-                    entry["config"] = None
-                results.append(entry)
-            return results
+        try:
+            with SQLiteStorage._get_connection(
+                db_path, configure_pragmas=False, must_exist=True, read_only=True
+            ) as conn:
+                cursor = conn.cursor()
+                try:
+                    run_id_col = (
+                        "run_id, "
+                        if SQLiteStorage._supports_run_ids(conn, table)
+                        else ""
+                    )
+                    cursor.execute(
+                        f"""SELECT timestamp, {run_id_col}run_name, {extra_cols}metrics, log_id
+                        FROM {table} ORDER BY {order_by}"""
+                    )
+                except sqlite3.OperationalError:
+                    return []
+                rows = cursor.fetchall()
+                results = []
+                for row in rows:
+                    metrics = deserialize_values(orjson.loads(row["metrics"]))
+                    entry = {
+                        "project": project,
+                        "run": row["run_name"],
+                        "run_id": row["run_name"],
+                        "metrics": metrics,
+                        "timestamp": row["timestamp"],
+                        "log_id": row["log_id"],
+                    }
+                    if "run_id" in row.keys():
+                        entry["run_id"] = row["run_id"]
+                    for field in extra_fields or []:
+                        entry[field] = row[field]
+                    if include_config:
+                        entry["config"] = None
+                    results.append(entry)
+                return results
+        except FileNotFoundError:
+            return []

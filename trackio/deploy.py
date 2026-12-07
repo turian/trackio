@@ -2,6 +2,7 @@ import importlib.metadata
 import io
 import json as json_mod
 import os
+import sqlite3
 import tempfile
 import threading
 import time
@@ -763,12 +764,22 @@ def upload_db_to_space(project: str, space_id: str, force: bool = False) -> None
             print(f"* Warning: Could not check if project exists on Space: {e}")
             print("* Proceeding with upload...")
 
-    client.predict(
-        api_name="/upload_db_to_space",
-        project=project,
-        uploaded_db=handle_file(db_path),
-        hf_token=huggingface_hub.utils.get_token(),
-    )
+    with tempfile.TemporaryDirectory() as snapshot_dir:
+        snapshot_path = Path(snapshot_dir) / db_path.name
+        with SQLiteStorage._get_connection(
+            db_path, configure_pragmas=False, must_exist=True, read_only=True
+        ) as src_conn:
+            dst_conn = sqlite3.connect(str(snapshot_path), timeout=30.0)
+            try:
+                SQLiteStorage._backup_with_deadline(src_conn, dst_conn, timeout=30.0)
+            finally:
+                dst_conn.close()
+        client.predict(
+            api_name="/upload_db_to_space",
+            project=project,
+            uploaded_db=handle_file(snapshot_path),
+            hf_token=huggingface_hub.utils.get_token(),
+        )
 
 
 SYNC_BATCH_SIZE = 500
