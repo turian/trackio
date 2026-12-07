@@ -20,7 +20,7 @@
     logsHaveNewData,
   } from "../lib/dataProcessing.js";
   import { buildColorMap } from "../lib/stores.js";
-  import { isPositiveNumber } from "../lib/vega.js";
+  import { isPositiveNumber, resolveEffectiveXLim } from "../lib/vega.js";
   import {
     AUTO_PANELS_PER_ROW,
     getPlotColumns,
@@ -513,9 +513,9 @@
       relevant = relevant.filter((row) => isPositiveNumber(row[xColumn]));
     }
 
-    if (xLim) {
-      const loLim = Math.min(xLim[0], xLim[1]);
-      const hiLim = Math.max(xLim[0], xLim[1]);
+    const effectiveXLim = resolveEffectiveXLim(xLim, filterPositiveX);
+    if (effectiveXLim) {
+      const [loLim, hiLim] = effectiveXLim;
       const groups = new Map();
       for (const row of relevant) {
         const key = `${row.seriesKey}\0${row.data_type || "original"}`;
@@ -557,7 +557,7 @@
         xColumn,
         "value",
         "seriesKey",
-        xLim,
+        effectiveXLim ?? null,
         ["seriesKey", "run", "series_key", "device"],
         filterPositiveX,
       ).data,

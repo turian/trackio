@@ -197,6 +197,20 @@ describe("log-scale x-axis data preparation", () => {
     expect(yExtent).toEqual([1.0, 4.0]);
   });
 
+  test("preserves full positive extent when xLim is completely non-positive in log-X mode", () => {
+    const logs = [
+      { step: 0, loss: 50.0 },
+      { step: 1, loss: 4.0 },
+      { step: 10, loss: 2.0 },
+      { step: 100, loss: 1.0 },
+    ];
+    const { rows } = processRunData(logs, "run-1", 0, "step", true, false);
+    const { data, yExtent } = computeMetricPlotData(rows, "step", "loss", [-10, 0], true);
+
+    expect(data.map((r) => r.step)).toEqual([1, 10, 100]);
+    expect(yExtent).toEqual([1.0, 4.0]);
+  });
+
   test("drops an entirely non-positive-x run when another run has positive x values", () => {
     const runNonPos = processRunData(
       [

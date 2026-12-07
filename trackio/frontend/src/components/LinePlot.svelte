@@ -46,11 +46,14 @@
   let resolvedDashLabel = $derived(dashLabel || dashField);
   let resolvedYLabel = $derived(yLabel || (y.includes("/") ? y.split("/").pop() : y));
 
+  let preparedX = $derived(prepareXScale(data, x, xLim, logScaleX));
+  let plotData = $derived(preparedX.data);
+
   let legendEntries = $derived.by(() => {
-    if (!colorField || !data || data.length === 0) return [];
+    if (!colorField || !plotData || plotData.length === 0) return [];
     const seen = new Set();
     const entries = [];
-    for (const d of data) {
+    for (const d of plotData) {
       const key = d[colorField];
       if (key && !seen.has(key)) {
         seen.add(key);
@@ -64,7 +67,7 @@
     return entries;
   });
 
-  let colorSpecKey = $derived(buildColorSpecKey(data, colorField, colorMap));
+  let colorSpecKey = $derived(buildColorSpecKey(plotData, colorField, colorMap));
 
   const LEGEND_COLLAPSED_COUNT = 6;
   let legendExpanded = $state(false);
@@ -77,7 +80,7 @@
   );
 
   let dashLegendEntries = $derived.by(() => {
-    if (!dashField || !data || data.length === 0) return [];
+    if (!dashField || !plotData || plotData.length === 0) return [];
     const seen = new Set();
     const entries = [];
     const patterns = [
@@ -92,7 +95,7 @@
       [4, 2, 1, 2],
       [2, 1],
     ];
-    for (const d of data) {
+    for (const d of plotData) {
       const name = d[dashField];
       if (name && !seen.has(name)) {
         seen.add(name);
@@ -106,7 +109,7 @@
   });
 
   let dashSpecKey = $derived.by(() => {
-    if (!dashField || !data || data.length === 0) return "";
+    if (!dashField || !plotData || plotData.length === 0) return "";
     const parts = dashLegendEntries.map(
       (entry) => `${entry.name}:${entry.pattern.join(",")}`,
     );
@@ -130,8 +133,24 @@
     return { originalData, smoothedData, hasSmoothed: smoothedData.length > 0 };
   }
 
-  function buildSpec(preparedX = prepareXScale(data, x, xLim, logScaleX)) {
-    const plotRows = preparedX.data;
+  function extractSingletonRows(rows) {
+    const hasColor =
+      colorField && rows.length > 0 && Object.hasOwn(rows[0], colorField);
+    const hasDash =
+      dashField && rows.length > 0 && Object.hasOwn(rows[0], dashField);
+    const counts = new Map();
+    for (const d of rows) {
+      const key = `${hasColor ? (d[colorField] ?? "") : ""}\0${hasDash ? (d[dashField] ?? "") : ""}`;
+      counts.set(key, (counts.get(key) || 0) + 1);
+    }
+    return rows.filter((d) => {
+      const key = `${hasColor ? (d[colorField] ?? "") : ""}\0${hasDash ? (d[dashField] ?? "") : ""}`;
+      return counts.get(key) === 1;
+    });
+  }
+
+  function buildSpec(currentPreparedX = preparedX) {
+    const plotRows = currentPreparedX.data;
     const hasColor =
       colorField && plotRows.length > 0 && Object.hasOwn(plotRows[0], colorField);
     const hasDash =
@@ -146,6 +165,9 @@
     );
 
     const { originalData, smoothedData, hasSmoothed } = splitData(plotRows);
+    const singletonRows = extractSingletonRows(
+      hasSmoothed ? smoothedData : plotRows,
+    );
     lastHasSmoothed = hasSmoothed;
     const xVegaField = escapeVegaField(x);
     const yVegaField = escapeVegaField(y);
@@ -158,8 +180,8 @@
     const xEnc = {
       field: xVegaField,
       type: "quantitative",
-      scale: preparedX.scale,
-      ...(preparedX.axis ? { axis: preparedX.axis } : {}),
+      scale: currentPreparedX.scale,
+      ...(currentPreparedX.axis ? { axis: currentPreparedX.axis } : {}),
     };
     const yEnc = {
       field: yVegaField,
@@ -242,6 +264,13 @@
       name: layerName,
     });
 
+    const singletonPointLayer = {
+      data: { name: "data_singletons", values: singletonRows },
+      mark: { type: "circle", clip: true, size: 45, opacity: 1 },
+      encoding: { x: xEnc, y: yEnc, ...colorEnc },
+      name: "singleton_points",
+    };
+
     if (hasSmoothed) {
       layers.push({
         data: { name: "data_original", values: originalData },
@@ -255,6 +284,7 @@
         encoding: { x: xEnc, y: yEnc, ...colorEnc, ...dashEnc },
         name: "plot",
       });
+      layers.push(singletonPointLayer);
       layers.push(
         hoverPointLayer({ data: { name: "data_smoothed", values: smoothedData } }, "hover_points"),
       );
@@ -265,6 +295,7 @@
         encoding: { x: xEnc, y: yEnc, ...colorEnc, ...dashEnc },
         name: "plot",
       });
+      layers.push(singletonPointLayer);
       layers.push(
         hoverPointLayer({ data: { name: "data_plot", values: plotRows } }, "hover_points"),
       );
@@ -311,12 +342,10 @@
     };
   }
 
-  function getStructuralKey(
-    preparedX = prepareXScale(data, x, xLim, logScaleX),
-  ) {
-    const xDomain = preparedX.scale?.domain;
+  function getStructuralKey(currentPreparedX = preparedX) {
+    const xDomain = currentPreparedX.scale?.domain;
     const xKey = xDomain ? `${xDomain[0]},${xDomain[1]}` : "auto";
-    const xScaleType = preparedX.useLogX ? "log" : "linear";
+    const xScaleType = currentPreparedX.useLogX ? "log" : "linear";
     const yKey = yExtent ? `${yExtent[0]},${yExtent[1]}` : "auto";
     return `${y}\0${x}\0${colorSpecKey}\0${dashSpecKey}\0${title}\0${fullscreen}\0${!!onSelect}\0${xKey}\0${xScaleType}\0${yKey}`;
   }
@@ -326,23 +355,28 @@
     v.change(name, cs);
   }
 
-  function tryIncrementalUpdate(
-    preparedX = prepareXScale(data, x, xLim, logScaleX),
-  ) {
+  function tryIncrementalUpdate(currentPreparedX = preparedX) {
     const view = viewManager.current;
     if (!view) return false;
 
-    const { originalData, smoothedData, hasSmoothed } = splitData(preparedX.data);
+    const { originalData, smoothedData, hasSmoothed } = splitData(
+      currentPreparedX.data,
+    );
 
     if (hasSmoothed !== lastHasSmoothed) return false;
+
+    const singletonRows = extractSingletonRows(
+      hasSmoothed ? smoothedData : currentPreparedX.data,
+    );
 
     try {
       if (hasSmoothed) {
         replaceDataset(view, "data_original", originalData);
         replaceDataset(view, "data_smoothed", smoothedData);
       } else {
-        replaceDataset(view, "data_plot", preparedX.data);
+        replaceDataset(view, "data_plot", currentPreparedX.data);
       }
+      replaceDataset(view, "data_singletons", singletonRows);
 
       view.run();
       lastHasSmoothed = hasSmoothed;
@@ -369,9 +403,9 @@
     }
 
     const target = container;
-    const preparedX = prepareXScale(data, x, xLim, logScaleX);
-    const spec = buildSpec(preparedX);
-    const structuralKey = getStructuralKey(preparedX);
+    const currentPreparedX = preparedX;
+    const spec = buildSpec(currentPreparedX);
+    const structuralKey = getStructuralKey(currentPreparedX);
 
     try {
       const result = await viewManager.replace(
@@ -421,10 +455,10 @@
       return;
     }
 
-    const preparedX = prepareXScale(data, x, xLim, logScaleX);
-    const structuralKey = getStructuralKey(preparedX);
+    const currentPreparedX = preparedX;
+    const structuralKey = getStructuralKey(currentPreparedX);
     if (viewManager.current && structuralKey === lastStructuralKey) {
-      if (tryIncrementalUpdate(preparedX)) return;
+      if (tryIncrementalUpdate(currentPreparedX)) return;
     }
 
     await fullRender();

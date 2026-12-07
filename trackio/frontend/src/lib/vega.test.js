@@ -2,7 +2,12 @@ import { field as vegaField, parse, View } from "vega";
 import { compile } from "vega-lite";
 import { describe, expect, test } from "vitest";
 
-import { escapeVegaField, isPositiveNumber, prepareXScale } from "./vega.js";
+import {
+  escapeVegaField,
+  isPositiveNumber,
+  prepareXScale,
+  resolveEffectiveXLim,
+} from "./vega.js";
 
 describe("escapeVegaField", () => {
   test("leaves simple field names unchanged", () => {
@@ -112,14 +117,41 @@ describe("prepareXScale", () => {
     expect(invertedMid).toBeCloseTo(100, 1);
   });
 
-  test("renders readable ticks on sub-decade positive ranges", async () => {
-    const { xLabels } = await renderLogXChart([0.05, 0.1, 0.5, 0.9], null, true);
+  test("renders readable ticks on narrow sub-decade log zoom ranges like [80, 88] and [0.081, 0.089]", async () => {
+    const subDecadeSmall = await renderLogXChart([0.05, 0.1, 0.5, 0.9], null, true);
+    expect(subDecadeSmall.xLabels.length).toBeGreaterThanOrEqual(3);
+    expect(subDecadeSmall.xLabels.every((label) => Number(label) > 0)).toBe(true);
 
-    expect(xLabels.length).toBeGreaterThanOrEqual(3);
-    expect(xLabels.every((label) => Number(label) > 0)).toBe(true);
+    const zoom80 = await renderLogXChart(
+      [1, 50, 80, 84, 88, 100],
+      [80, 88],
+      true,
+    );
+    expect(zoom80.domain).toEqual([80, 88]);
+    expect(zoom80.xLabels.length).toBeGreaterThanOrEqual(2);
+    expect(
+      zoom80.xLabels.every((label) => {
+        const n = Number(label);
+        return Number.isFinite(n) && n >= 80 && n <= 88;
+      }),
+    ).toBe(true);
+
+    const zoomTiny = await renderLogXChart(
+      [0.05, 0.081, 0.085, 0.089, 0.1],
+      [0.081, 0.089],
+      true,
+    );
+    expect(zoomTiny.domain).toEqual([0.081, 0.089]);
+    expect(zoomTiny.xLabels.length).toBeGreaterThanOrEqual(2);
+    expect(
+      zoomTiny.xLabels.every((label) => {
+        const n = Number(label);
+        return Number.isFinite(n) && n >= 0.081 && n <= 0.089;
+      }),
+    ).toBe(true);
   });
 
-  test("pads a constant positive X domain by half a decade so Vega-Lite renders surrounding ticks", async () => {
+  test("pads constant positive X domains safely, including extreme float boundaries", async () => {
     const { prepared, domain, xLabels } = await renderLogXChart([10, 10], null, true);
 
     expect(prepared.useLogX).toBe(true);
@@ -127,6 +159,25 @@ describe("prepareXScale", () => {
     expect(domain[1]).toBeCloseTo(10 * Math.sqrt(10));
     expect(xLabels).toContain("10");
     expect(xLabels.length).toBeGreaterThan(1);
+
+    const huge = prepareXScale([{ step: 1e308, loss: 1 }], "step", null, true);
+    expect(huge.useLogX).toBe(true);
+    expect(Number.isFinite(huge.scale.domain[0])).toBe(true);
+    expect(Number.isFinite(huge.scale.domain[1])).toBe(true);
+    expect(huge.scale.domain[0]).toBeGreaterThan(0);
+    expect(huge.scale.domain[0]).toBeLessThan(huge.scale.domain[1]);
+    expect(huge.scale.domain[1]).toBe(1e308);
+
+    const tiny = prepareXScale(
+      [{ step: Number.MIN_VALUE, loss: 1 }],
+      "step",
+      null,
+      true,
+    );
+    expect(tiny.useLogX).toBe(true);
+    expect(tiny.scale.domain[0]).toBe(Number.MIN_VALUE);
+    expect(Number.isFinite(tiny.scale.domain[1])).toBe(true);
+    expect(tiny.scale.domain[1]).toBeGreaterThan(tiny.scale.domain[0]);
   });
 
   test("filters non-positive X values without colliding step=0 with step=1", () => {
@@ -178,7 +229,13 @@ describe("prepareXScale", () => {
     const fromZero = prepareXScale(rows, "step", [0, 50], true);
     expect(fromZero.scale).toEqual({ type: "log", domain: [1, 50] });
 
-    // Positive upper bound below min positive data stays strictly positive
+    // Linear zoom [0, 1] where minVal === hi preserves explicit upper bound 1 by padding downward
+    const atMinBound = prepareXScale(rows, "step", [0, 1], true);
+    expect(atMinBound.scale.type).toBe("log");
+    expect(atMinBound.scale.domain[0]).toBeCloseTo(1 / Math.sqrt(10));
+    expect(atMinBound.scale.domain[1]).toBe(1);
+
+    // Positive upper bound below min positive data stays strictly positive and preserves hi
     const belowMin = prepareXScale(rows, "step", [0, 0.5], true);
     expect(belowMin.scale.type).toBe("log");
     expect(belowMin.scale.domain[0]).toBeCloseTo(0.5 / Math.sqrt(10));
@@ -187,5 +244,7 @@ describe("prepareXScale", () => {
     // Completely non-positive xLim falls back to positive data extent
     const allNegLim = prepareXScale(rows, "step", [-10, -1], true);
     expect(allNegLim.scale).toEqual({ type: "log", domain: [1, 1000] });
+    expect(resolveEffectiveXLim([-10, 0], true)).toBeUndefined();
+    expect(resolveEffectiveXLim([-10, 0], false)).toEqual([-10, 0]);
   });
 });

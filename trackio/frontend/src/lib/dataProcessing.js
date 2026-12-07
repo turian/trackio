@@ -1,4 +1,4 @@
-import { isPositiveNumber } from "./vega.js";
+import { isPositiveNumber, resolveEffectiveXLim } from "./vega.js";
 
 const RESERVED_KEYS = [
   "project",
@@ -182,9 +182,9 @@ export function computeMetricPlotData(
   if (filterPositiveX) {
     relevant = relevant.filter((r) => isPositiveNumber(r[xColumn]));
   }
-  if (xLim) {
-    const loLim = Math.min(xLim[0], xLim[1]);
-    const hiLim = Math.max(xLim[0], xLim[1]);
+  const effectiveXLim = resolveEffectiveXLim(xLim, filterPositiveX);
+  if (effectiveXLim) {
+    const [loLim, hiLim] = effectiveXLim;
     const groups = new Map();
     for (const r of relevant) {
       const key = `${r.series_key || r.run || ""}\0${r.data_type || "original"}`;
@@ -226,7 +226,7 @@ export function computeMetricPlotData(
       xColumn,
       metric,
       "series_key",
-      xLim,
+      effectiveXLim ?? null,
       ["run", "series_key"],
       filterPositiveX,
     ).data,

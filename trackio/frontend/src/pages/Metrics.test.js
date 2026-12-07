@@ -135,4 +135,30 @@ describe("Metrics logScaleX routing", () => {
       1, 100, 1000,
     ]);
   });
+
+  it("keeps full positive data when URL ?xmin=&xmax= is non-positive under logScaleX", async () => {
+    window.history.replaceState({}, "", "/?xmin=-10&xmax=0");
+
+    component = mount(Metrics, {
+      target,
+      props: {
+        project: "demo",
+        selectedRuns: [runA, runB],
+        allRuns: [runA, runB],
+        appBootstrapReady: true,
+        realtimeEnabled: false,
+        smoothing: 0,
+        logScaleX: true,
+      },
+    });
+
+    await vi.waitFor(() => expect(linePlots).toHaveLength(1));
+
+    const [line] = linePlots;
+    expect(line.logScaleX).toBe(true);
+    expect(line.xLim).toEqual([-10, 0]);
+    expect([...new Set(line.data.map((r) => r.step))].sort((a, b) => a - b)).toEqual([
+      1, 100, 1000,
+    ]);
+  });
 });

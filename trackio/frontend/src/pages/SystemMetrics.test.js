@@ -137,4 +137,37 @@ describe("System Metrics smoothing", () => {
     expect(plots[0].logScaleX).toBe(true);
     expect(plots[0].xLim).toEqual([5, 15]);
   });
+
+  it("preserves full positive extent in comparison plots when xLim is non-positive under logScaleX", async () => {
+    const state = new SvelteMap([["logScaleX", false]]);
+    component = mount(SystemMetrics, {
+      target,
+      props: {
+        project: "demo",
+        selectedRuns: [run],
+        allRuns: [run],
+        appBootstrapReady: true,
+        realtimeEnabled: false,
+        smoothing: 0,
+        get logScaleX() {
+          return state.get("logScaleX");
+        },
+      },
+    });
+    await vi.waitFor(() => expect(plots).toHaveLength(2));
+
+    plots[0].onSelect([-5, 0]);
+    flushSync();
+    await tick();
+
+    state.set("logScaleX", true);
+    flushSync();
+    await tick();
+
+    const [direct, comparison] = plots;
+    expect(direct.data.map((row) => row.time)).toEqual(
+      Array.from({ length: 19 }, (_, i) => i + 1),
+    );
+    expect(comparison.data).toHaveLength(38);
+  });
 });

@@ -1,6 +1,8 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { flushSync, mount, unmount, tick } from "svelte";
 import { SvelteMap } from "svelte/reactivity";
+import { parse, View } from "vega";
+import { compile } from "vega-lite";
 import LinePlot from "./LinePlot.svelte";
 
 const { embedMock, viewInstances } = vi.hoisted(() => ({
@@ -141,7 +143,7 @@ describe("LinePlot native logScaleX", () => {
     ).toEqual([1, 100]);
 
     // Update data inside the fixed xLim & yExtent: should take incremental update path
-    // without re-embedding, and must still exclude step=0 from the changeset.
+    // without re-embedding, and must still exclude step=0 from the inserted changeset.
     state.set("data", [
       { step: 0, loss: 10.0, series_key: "r1", run: "r1", data_type: "original" },
       { step: 1, loss: 5.0, series_key: "r1", run: "r1", data_type: "original" },
@@ -152,8 +154,126 @@ describe("LinePlot native logScaleX", () => {
     await tick();
 
     expect(embedMock).toHaveBeenCalledTimes(1);
-    expect(viewInstances[0].change).toHaveBeenCalledTimes(1);
+    const plotChangeCall = viewInstances[0].change.mock.calls.find(
+      ([name]) => name === "data_plot",
+    );
+    expect(plotChangeCall).toBeDefined();
+    // Apply the Vega changeset against a real headless View to verify inserted rows.
+    const checkSpec = {
+      ...embedMock.mock.calls[0][1],
+      width: 300,
+      height: 200,
+    };
+    const vegaView = new View(parse(compile(checkSpec).spec), { renderer: "none" });
+    await vegaView.runAsync();
+    vegaView.change("data_plot", plotChangeCall[1]);
+    await vegaView.runAsync();
+    expect(vegaView.data("data_plot").map((r) => r.step)).toEqual([1, 10, 100]);
+    vegaView.finalize();
     expect(viewInstances[0].run).toHaveBeenCalled();
+  });
+
+  it("re-embeds with updated color domain when a previously <=0-only run gains positive X points", async () => {
+    const colorMap = { rA: "#e11d48", rB: "#2563eb" };
+    const state = new SvelteMap([
+      [
+        "data",
+        [
+          { step: 1, loss: 5.0, series_key: "rA", run: "rA", data_type: "original" },
+          { step: 100, loss: 1.0, series_key: "rA", run: "rA", data_type: "original" },
+          { step: 0, loss: 8.0, series_key: "rB", run: "rB", data_type: "original" },
+        ],
+      ],
+    ]);
+
+    component = mount(LinePlot, {
+      target,
+      props: {
+        get data() {
+          return state.get("data");
+        },
+        x: "step",
+        y: "loss",
+        colorField: "series_key",
+        colorDisplayField: "run",
+        colorMap,
+        xLim: [1, 100],
+        yExtent: [1.0, 8.0],
+        logScaleX: true,
+      },
+    });
+
+    await vi.waitFor(() => expect(embedMock).toHaveBeenCalledTimes(1));
+    expect(embedMock.mock.calls[0][1].layer[0].encoding.color.scale).toEqual({
+      domain: ["rA"],
+      range: ["#e11d48"],
+    });
+
+    state.set("data", [
+      { step: 1, loss: 5.0, series_key: "rA", run: "rA", data_type: "original" },
+      { step: 100, loss: 1.0, series_key: "rA", run: "rA", data_type: "original" },
+      { step: 0, loss: 8.0, series_key: "rB", run: "rB", data_type: "original" },
+      { step: 10, loss: 3.0, series_key: "rB", run: "rB", data_type: "original" },
+    ]);
+    flushSync();
+    await tick();
+
+    await vi.waitFor(() => expect(embedMock).toHaveBeenCalledTimes(2));
+    expect(embedMock.mock.calls[1][1].layer[0].encoding.color.scale).toEqual({
+      domain: ["rA", "rB"],
+      range: ["#e11d48", "#2563eb"],
+    });
+  });
+
+  it("renders a visible singleton point when log-X filtering leaves a series with one surviving sample", async () => {
+    const data = [
+      { step: 0, loss: 5.0, series_key: "rSingle", run: "rSingle", data_type: "original" },
+      { step: 1, loss: 2.5, series_key: "rSingle", run: "rSingle", data_type: "original" },
+      { step: 1, loss: 4.0, series_key: "rMulti", run: "rMulti", data_type: "original" },
+      { step: 10, loss: 2.0, series_key: "rMulti", run: "rMulti", data_type: "original" },
+      { step: 100, loss: 1.0, series_key: "rMulti", run: "rMulti", data_type: "original" },
+    ];
+
+    component = mount(LinePlot, {
+      target,
+      props: {
+        data,
+        x: "step",
+        y: "loss",
+        colorField: "series_key",
+        colorDisplayField: "run",
+        colorMap: { rSingle: "#e11d48", rMulti: "#2563eb" },
+        logScaleX: true,
+      },
+    });
+
+    await vi.waitFor(() => expect(embedMock).toHaveBeenCalledTimes(1));
+    const spec = embedMock.mock.calls[0][1];
+    const singletonLayer = spec.layer.find((l) => l.name === "singleton_points");
+    expect(singletonLayer).toBeDefined();
+    expect(singletonLayer.data.values.map((r) => [r.series_key, r.step])).toEqual([
+      ["rSingle", 1],
+    ]);
+
+    // Verify in a real compiled Vega view that the singleton renders as a visible opaque circle.
+    const compiled = compile({ ...spec, width: 320, height: 220 }).spec;
+    const vegaView = new View(parse(compiled), { renderer: "none" });
+    await vegaView.runAsync();
+    const visibleCircles = [];
+    const walk = (node) => {
+      if (node.marktype === "symbol" && node.name === "singleton_points_marks") {
+        for (const item of node.items || []) {
+          if (item.opacity === 1) visibleCircles.push(item);
+        }
+      }
+      for (const item of node.items || []) {
+        if (item.items) item.items.forEach(walk);
+      }
+    };
+    walk(vegaView.scenegraph().root);
+    expect(visibleCircles).toHaveLength(1);
+    expect(visibleCircles[0].fill).toBe("#e11d48");
+    vegaView.finalize();
   });
 
   it("forwards normalized brush zoom ranges and ignores degenerate zero-width selections", async () => {
