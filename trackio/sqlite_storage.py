@@ -1522,6 +1522,7 @@ class SQLiteStorage:
         *,
         json_col: str,
         structural_set: set[str],
+        pandas_index_cols: set[str],
         columns: list[str],
         pa: Any,
         batch_size: int = 16384,
@@ -1533,7 +1534,6 @@ class SQLiteStorage:
         # Legacy unflattened Parquet files were exported directly from SQLite tables,
         # so they contain only structural columns (plus any pandas-serialized index
         # columns) alongside the single JSON column.
-        pandas_index_cols = SQLiteStorage._pandas_index_columns(schema.metadata)
         if any(
             name not in structural_set
             and name != json_col
@@ -1560,14 +1560,17 @@ class SQLiteStorage:
         trailing_structural_cols = set(columns[columns.index(json_col) + 1 :])
         # Flattened exports place expanded payload keys after all structural columns,
         # whereas SQLite table order puts `metrics`/`config` before trailing columns
-        # (`log_id`/`space_id` or `created_at`).
+        # (`log_id`/`space_id` or `created_at`). Exclude pandas-declared index columns
+        # from column-order inference because pandas appends index columns at the end.
         all_structural_precede = all(
             idx < json_col_idx
             for idx, name in enumerate(schema_names)
-            if name in structural_set
+            if name in structural_set and name not in pandas_index_cols
         )
         has_flattened_order = all_structural_precede and any(
-            idx < json_col_idx and name in trailing_structural_cols
+            idx < json_col_idx
+            and name in trailing_structural_cols
+            and name not in pandas_index_cols
             for idx, name in enumerate(schema_names)
         )
 
@@ -1642,10 +1645,14 @@ class SQLiteStorage:
                     f"Duplicate column names in parquet file {parquet_path}"
                 )
             schema_indices = {name: idx for idx, name in enumerate(schema_names)}
+            pandas_index_cols = SQLiteStorage._pandas_index_columns(
+                parquet_file.schema_arrow.metadata
+            )
             is_legacy_json = SQLiteStorage._is_legacy_json_parquet(
                 parquet_file,
                 json_col=json_col,
                 structural_set=structural_set,
+                pandas_index_cols=pandas_index_cols,
                 columns=columns,
                 pa=pa,
                 batch_size=batch_size,
@@ -1680,7 +1687,10 @@ class SQLiteStorage:
                             {} for _ in range(num_rows)
                         ]
                         for col_idx, col_name in enumerate(schema_names):
-                            if col_name in structural_set:
+                            if (
+                                col_name in structural_set
+                                or col_name in pandas_index_cols
+                            ):
                                 continue
                             for (
                                 row_idx,

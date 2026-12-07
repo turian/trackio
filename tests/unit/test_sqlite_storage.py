@@ -2219,6 +2219,43 @@ def test_import_from_parquet_handles_user_metrics_and_config_column_collisions(
         ).replace_schema_metadata(pandas_meta),
         Path(temp_dir) / f"{pandas_sibling_control_project}.parquet",
     )
+    # A structural column appended at the end as a pandas index (`step`) must not
+    # distort flattened column-order detection, while still populating SQLite's step.
+    step_index_meta = {b"pandas": orjson.dumps({"index_columns": ["step"]})}
+    pandas_step_index_str_project = "proj_pandas_step_index_str"
+    pq.write_table(
+        pa.table(
+            {
+                "id": pa.array([1], type=pa.int64()),
+                "run_id": pa.array(["rid_1"], type=pa.string()),
+                "timestamp": pa.array(["2026-01-01T00:00:00+00:00"], type=pa.string()),
+                "run_name": pa.array(["run_1"], type=pa.string()),
+                "log_id": pa.array([None], type=pa.string()),
+                "space_id": pa.array([None], type=pa.string()),
+                "metrics": pa.array(['{"loss":7}'], type=pa.string()),
+                "step": pa.array([4], type=pa.int64()),
+            }
+        ).replace_schema_metadata(step_index_meta),
+        Path(temp_dir) / f"{pandas_step_index_str_project}.parquet",
+    )
+    pandas_step_index_struct_project = "proj_pandas_step_index_struct"
+    pq.write_table(
+        pa.table(
+            {
+                "id": pa.array([1], type=pa.int64()),
+                "run_id": pa.array(["rid_1"], type=pa.string()),
+                "timestamp": pa.array(["2026-01-01T00:00:00+00:00"], type=pa.string()),
+                "run_name": pa.array(["run_1"], type=pa.string()),
+                "log_id": pa.array([None], type=pa.string()),
+                "space_id": pa.array([None], type=pa.string()),
+                "metrics": pa.array(
+                    [{"loss": 7}], type=pa.struct([("loss", pa.int64())])
+                ),
+                "step": pa.array([5], type=pa.int64()),
+            }
+        ).replace_schema_metadata(step_index_meta),
+        Path(temp_dir) / f"{pandas_step_index_struct_project}.parquet",
+    )
 
     SQLiteStorage.import_from_parquet()
 
@@ -2229,5 +2266,23 @@ def test_import_from_parquet_handles_user_metrics_and_config_column_collisions(
     assert SQLiteStorage.get_logs(pandas_bin_project, run="run_1")[0]["loss"] == 7
     assert SQLiteStorage.get_logs(pandas_json_project, run="run_1")[0]["loss"] == 7
     control_log = SQLiteStorage.get_logs(pandas_sibling_control_project, run="run_1")[0]
-    assert control_log["metrics"] == '{"loss":7}'
-    assert control_log["acc"] == 0.9
+    assert control_log == {
+        "metrics": '{"loss":7}',
+        "acc": 0.9,
+        "timestamp": "2026-01-01T00:00:00+00:00",
+        "step": 0,
+    }
+    step_str_log = SQLiteStorage.get_logs(pandas_step_index_str_project, run="run_1")[0]
+    assert step_str_log == {
+        "metrics": '{"loss":7}',
+        "timestamp": "2026-01-01T00:00:00+00:00",
+        "step": 4,
+    }
+    step_struct_log = SQLiteStorage.get_logs(
+        pandas_step_index_struct_project, run="run_1"
+    )[0]
+    assert step_struct_log == {
+        "metrics": {"loss": 7},
+        "timestamp": "2026-01-01T00:00:00+00:00",
+        "step": 5,
+    }
