@@ -28,6 +28,8 @@
     availableSystemDevices = [],
     selectedSystemDevices = $bindable([]),
     smoothing = $bindable(10),
+    removeOutliers = $bindable(false),
+    outlierSigma = $bindable(2),
     panelsPerRow = $bindable(AUTO_PANELS_PER_ROW),
     mediaPerRow = $bindable(AUTO_PANELS_PER_ROW),
     xAxis = $bindable("step"),
@@ -472,6 +474,25 @@
               max={100}
               step={1}
             />
+          </div>
+
+          <div class="section">
+            <GradioCheckbox
+              label="Remove outliers"
+              bind:checked={removeOutliers}
+            />
+            {#if removeOutliers}
+              <div class="outlier-slider">
+                <GradioSlider
+                  label={`Outlier range (±σ): ${Number(outlierSigma).toFixed(1)}`}
+                  info="Clip Y-axis to mean ± σ (0 = no clipping)"
+                  bind:value={outlierSigma}
+                  min={0}
+                  max={5}
+                  step={0.1}
+                />
+              </div>
+            {/if}
           </div>
 
           <div class="section">
@@ -934,5 +955,8 @@
   .group-checkbox-list {
     padding: 4px 10px;
     max-height: none;
+  }
+  .outlier-slider {
+    margin-top: 8px;
   }
 </style>

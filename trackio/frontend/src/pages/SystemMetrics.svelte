@@ -14,6 +14,7 @@
   import {
     groupMetricsByPrefix,
     computeMetricPlotData,
+    computeVisibleYExtent,
     downsample,
     filterMetricsByRegex,
     processRunData,
@@ -32,6 +33,8 @@
     allRuns = [],
     runConfigs = {},
     smoothing = 10,
+    removeOutliers = false,
+    outlierSigma = 2,
     panelsPerRow = AUTO_PANELS_PER_ROW,
     showComparer = false,
     showHeaders = true,
@@ -74,9 +77,11 @@
   let plotDataByMetric = $derived.by(() => {
     const map = new Map();
     const lim = xLim;
+    const outlierOpts = { removeOutliers, outlierSigma };
     for (const g of Object.values(metricGroups)) {
       for (const m of g.direct) {
-        if (!map.has(m)) map.set(m, computeMetricPlotData(systemData, xColumn, m, lim));
+        if (!map.has(m))
+          map.set(m, computeMetricPlotData(systemData, xColumn, m, lim, outlierOpts));
       }
     }
     return map;
@@ -103,10 +108,14 @@
   let comparisonPlotsByKey = $derived.by(() => {
     const map = new Map();
     const lim = xLim;
+    const outlierOpts = { removeOutliers, outlierSigma };
     for (const [groupName, comparisonMetrics] of comparisonMetricsByGroup.entries()) {
       for (const [metricName, metrics] of Object.entries(comparisonMetrics)) {
         const key = `sys:${groupName}:compare:${metricName}`;
-        map.set(key, computeComparisonPlotData(systemData, xColumn, metrics, lim));
+        map.set(
+          key,
+          computeComparisonPlotData(systemData, xColumn, metrics, lim, outlierOpts),
+        );
       }
     }
     return map;
@@ -473,7 +482,7 @@
     return ordered;
   }
 
-  function computeComparisonPlotData(rows, xColumn, metrics, xLim) {
+  function computeComparisonPlotData(rows, xColumn, metrics, xLim, options = {}) {
     if (!metrics || metrics.length === 0) {
       return { data: [], yExtent: undefined };
     }
@@ -522,16 +531,13 @@
     const originals = relevant.filter(
       (row) => row.data_type === "original" || !row.data_type,
     );
-    let yExtent = undefined;
-    if (originals.length > 0) {
-      let yMin = Infinity;
-      let yMax = -Infinity;
-      for (const row of originals) {
-        if (row.value < yMin) yMin = row.value;
-        if (row.value > yMax) yMax = row.value;
-      }
-      if (yMin !== Infinity) yExtent = [yMin, yMax];
-    }
+    const yExtent = computeVisibleYExtent(
+      originals,
+      xColumn,
+      "value",
+      xLim,
+      options,
+    );
 
     return {
       data: downsample(

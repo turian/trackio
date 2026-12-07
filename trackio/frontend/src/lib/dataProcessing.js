@@ -151,14 +151,119 @@ export function getMetricColumns(rows) {
   return getNumericColumns(rows).filter((c) => !RESERVED_KEYS.includes(c));
 }
 
-export function computeMetricPlotData(masterData, xColumn, metric, xLim) {
+export function computeOutlierYExtent(
+  values,
+  sigma,
+  { logScale = false } = {},
+) {
+  if (!values || values.length === 0) return undefined;
+
+  const valid = [];
+  let yMin = Infinity;
+  let yMax = -Infinity;
+  for (const v of values) {
+    if (typeof v !== "number" || !Number.isFinite(v)) continue;
+    if (logScale && v <= 0) continue;
+    valid.push(v);
+    if (v < yMin) yMin = v;
+    if (v > yMax) yMax = v;
+  }
+
+  if (valid.length === 0) return undefined;
+
+  const s = Number(sigma);
+  if (!Number.isFinite(s) || s <= 0) {
+    return [yMin, yMax];
+  }
+
+  const samples = logScale ? valid.map((v) => Math.log10(v)) : valid;
+  let sum = 0;
+  for (const x of samples) sum += x;
+  const mean = sum / samples.length;
+
+  let sqSum = 0;
+  for (const x of samples) {
+    const d = x - mean;
+    sqSum += d * d;
+  }
+  const std = Math.sqrt(sqSum / samples.length);
+  if (!Number.isFinite(std) || std <= 0) {
+    return [yMin, yMax];
+  }
+
+  const rawLo = logScale ? 10 ** (mean - s * std) : mean - s * std;
+  const rawHi = logScale ? 10 ** (mean + s * std) : mean + s * std;
+  const lo = Math.max(yMin, rawLo);
+  const hi = Math.min(yMax, rawHi);
+
+  if (!Number.isFinite(lo) || !Number.isFinite(hi) || lo >= hi) {
+    return [yMin, yMax];
+  }
+  if (logScale && lo <= 0) {
+    return [yMin, yMax];
+  }
+  return [lo, hi];
+}
+
+export function computeVisibleYExtent(
+  originals,
+  xColumn,
+  yField,
+  xLim,
+  { removeOutliers = false, outlierSigma = 2, logScale = false } = {},
+) {
+  if (!originals || originals.length === 0) return undefined;
+
+  const s = Number(outlierSigma);
+  const applyOutliers = removeOutliers && Number.isFinite(s) && s > 0;
+
+  let extentRows = originals;
+  if (applyOutliers && xLim) {
+    const lo = Math.min(xLim[0], xLim[1]);
+    const hi = Math.max(xLim[0], xLim[1]);
+    const inWindow = originals.filter(
+      (r) =>
+        typeof r[xColumn] === "number" &&
+        r[xColumn] >= lo &&
+        r[xColumn] <= hi,
+    );
+    if (inWindow.length > 0) {
+      extentRows = inWindow;
+    }
+  }
+
+  const values = [];
+  let yMin = Infinity;
+  let yMax = -Infinity;
+  for (const r of extentRows) {
+    const v = r[yField];
+    if (typeof v === "number" && Number.isFinite(v)) {
+      values.push(v);
+      if (v < yMin) yMin = v;
+      if (v > yMax) yMax = v;
+    }
+  }
+  if (values.length === 0) return undefined;
+  if (!applyOutliers) return [yMin, yMax];
+
+  const clipped = computeOutlierYExtent(values, s, { logScale });
+  return clipped ?? [yMin, yMax];
+}
+
+export function computeMetricPlotData(
+  masterData,
+  xColumn,
+  metric,
+  xLim,
+  options = {},
+) {
   let relevant = masterData.filter(
     (r) => r[metric] != null && r[metric] !== undefined,
   );
   if (xLim) {
     const groups = new Map();
     for (const r of relevant) {
-        const key = `${r.series_key || r.run || ""}\0${r.data_type || "original"}`;
+      const key = `${r.series_key || r.run || ""}\0${r.data_type || "original"}`;
       if (!groups.has(key)) groups.set(key, []);
       groups.get(key).push(r);
     }
@@ -178,19 +283,13 @@ export function computeMetricPlotData(masterData, xColumn, metric, xLim) {
   const originals = relevant.filter(
     (r) => r.data_type === "original" || !r.data_type,
   );
-  let yExtent = undefined;
-  if (originals.length > 0) {
-    let yMin = Infinity;
-    let yMax = -Infinity;
-    for (const r of originals) {
-      const v = r[metric];
-      if (v != null) {
-        if (v < yMin) yMin = v;
-        if (v > yMax) yMax = v;
-      }
-    }
-    if (yMin !== Infinity) yExtent = [yMin, yMax];
-  }
+  const yExtent = computeVisibleYExtent(
+    originals,
+    xColumn,
+    metric,
+    xLim,
+    options,
+  );
   return {
     data: downsample(relevant, xColumn, metric, "series_key", xLim, [
       "run",

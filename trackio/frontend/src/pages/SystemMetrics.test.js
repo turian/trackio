@@ -90,4 +90,25 @@ describe("System Metrics smoothing", () => {
     );
     expect(plots).toHaveLength(0);
   });
+
+  it("clips yExtent on direct and comparison plots when removeOutliers is enabled", async () => {
+    const spikyLogs = Array.from({ length: 10 }, (_, i) => ({
+      timestamp: new Date(Date.UTC(2026, 0, 1, 0, 0, i)).toISOString(),
+      "cpu/utilization": i === 9 ? 100 : 1,
+      "gpu/0/utilization": i === 9 ? 100 : 1,
+      "gpu/1/utilization": 1,
+    }));
+    getSystemLogsBatch.mockResolvedValue([
+      { run: run.name, run_id: run.id, logs: spikyLogs },
+    ]);
+
+    await render({ smoothing: 0, removeOutliers: true, outlierSigma: 2 });
+    await vi.waitFor(() => expect(plots).toHaveLength(2));
+
+    const [direct, comparison] = plots;
+    expect(direct.yExtent[0]).toBe(1);
+    expect(direct.yExtent[1]).toBeCloseTo(70.3, 6);
+    expect(comparison.yExtent[0]).toBe(1);
+    expect(comparison.yExtent[1]).toBeLessThan(100);
+  });
 });
