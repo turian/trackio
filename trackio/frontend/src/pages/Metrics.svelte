@@ -84,8 +84,8 @@
       : histogramMetrics,
   );
 
-  function getPlotResult(metric) {
-    return computeMetricPlotData(masterData, xColumn, metric, xLim);
+  function getPlotResult(metric, useLogX = logScaleX) {
+    return computeMetricPlotData(masterData, xColumn, metric, xLim, useLogX);
   }
 
   let autoLayout = $derived(isAutoPanels(panelsPerRow));
@@ -481,10 +481,10 @@
         {#if orderedDirect.length > 0}
           <div class="plot-grid" class:auto={autoLayout} style="--cols: {directCols}">
             {#each orderedDirect as metric, i}
-              {@const plotResult = getPlotResult(metric)}
+              {@const useBar = singlePointMetrics.has(metric)}
+              {@const plotResult = getPlotResult(metric, logScaleX && !useBar)}
               {@const plotData = plotResult.data}
               {@const yExtent = plotResult.yExtent}
-              {@const useBar = singlePointMetrics.has(metric)}
               {@const directTitle = showHeaders ? metric.split("/").slice(1).join("/") || metric : metric}
               {#if plotData.length > 0}
                 {#if useBar}
@@ -510,6 +510,7 @@
                     colorDisplayField="run"
                     {colorMap}
                     {xLim}
+                    {logScaleX}
                     {yExtent}
                     onSelect={handlePlotSelect}
                     onResetZoom={handleResetZoom}
@@ -536,10 +537,10 @@
             >
               <div class="plot-grid" class:auto={autoLayout} style="--cols: {subCols}">
                 {#each orderedSub as metric, i}
-                  {@const plotResult = getPlotResult(metric)}
+                  {@const useBar = singlePointMetrics.has(metric)}
+                  {@const plotResult = getPlotResult(metric, logScaleX && !useBar)}
                   {@const plotData = plotResult.data}
                   {@const yExtent = plotResult.yExtent}
-                  {@const useBar = singlePointMetrics.has(metric)}
                   {@const subTitle = showHeaders ? metric.split("/").slice(2).join("/") || metric : metric}
                   {#if plotData.length > 0}
                     {#if useBar}
@@ -565,6 +566,7 @@
                         colorDisplayField="run"
                         {colorMap}
                         {xLim}
+                        {logScaleX}
                         {yExtent}
                         onSelect={handlePlotSelect}
                         onResetZoom={handleResetZoom}

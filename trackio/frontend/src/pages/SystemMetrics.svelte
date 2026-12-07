@@ -20,6 +20,7 @@
     logsHaveNewData,
   } from "../lib/dataProcessing.js";
   import { buildColorMap } from "../lib/stores.js";
+  import { isPositiveNumber } from "../lib/vega.js";
   import {
     AUTO_PANELS_PER_ROW,
     getPlotColumns,
@@ -74,9 +75,11 @@
   let plotDataByMetric = $derived.by(() => {
     const map = new Map();
     const lim = xLim;
+    const logX = logScaleX;
     for (const g of Object.values(metricGroups)) {
       for (const m of g.direct) {
-        if (!map.has(m)) map.set(m, computeMetricPlotData(systemData, xColumn, m, lim));
+        if (!map.has(m))
+          map.set(m, computeMetricPlotData(systemData, xColumn, m, lim, logX));
       }
     }
     return map;
@@ -103,10 +106,14 @@
   let comparisonPlotsByKey = $derived.by(() => {
     const map = new Map();
     const lim = xLim;
+    const logX = logScaleX;
     for (const [groupName, comparisonMetrics] of comparisonMetricsByGroup.entries()) {
       for (const [metricName, metrics] of Object.entries(comparisonMetrics)) {
         const key = `sys:${groupName}:compare:${metricName}`;
-        map.set(key, computeComparisonPlotData(systemData, xColumn, metrics, lim));
+        map.set(
+          key,
+          computeComparisonPlotData(systemData, xColumn, metrics, lim, logX),
+        );
       }
     }
     return map;
@@ -349,11 +356,6 @@
   });
 
   $effect(() => {
-    logScaleX;
-    xLim = null;
-  });
-
-  $effect(() => {
     smoothing;
     logScaleX;
     logScaleY;
@@ -473,7 +475,13 @@
     return ordered;
   }
 
-  function computeComparisonPlotData(rows, xColumn, metrics, xLim) {
+  function computeComparisonPlotData(
+    rows,
+    xColumn,
+    metrics,
+    xLim,
+    logX = false,
+  ) {
     if (!metrics || metrics.length === 0) {
       return { data: [], yExtent: undefined };
     }
@@ -497,7 +505,17 @@
       }
     }
 
+    // Filter non-positive X values before zoom-bridging, yExtent, and downsampling
+    // so hidden <= 0 samples don't distort yExtent, bridge across x=0, or skew bins.
+    const filterPositiveX =
+      logX && relevant.some((row) => isPositiveNumber(row[xColumn]));
+    if (filterPositiveX) {
+      relevant = relevant.filter((row) => isPositiveNumber(row[xColumn]));
+    }
+
     if (xLim) {
+      const loLim = Math.min(xLim[0], xLim[1]);
+      const hiLim = Math.max(xLim[0], xLim[1]);
       const groups = new Map();
       for (const row of relevant) {
         const key = `${row.seriesKey}\0${row.data_type || "original"}`;
@@ -510,8 +528,8 @@
         rowsForSeries.sort((a, b) => a[xColumn] - b[xColumn]);
         let lo = 0;
         let hi = rowsForSeries.length - 1;
-        while (lo < rowsForSeries.length && rowsForSeries[lo][xColumn] < xLim[0]) lo++;
-        while (hi >= 0 && rowsForSeries[hi][xColumn] > xLim[1]) hi--;
+        while (lo < rowsForSeries.length && rowsForSeries[lo][xColumn] < loLim) lo++;
+        while (hi >= 0 && rowsForSeries[hi][xColumn] > hiLim) hi--;
         lo = Math.max(0, lo - 1);
         hi = Math.min(rowsForSeries.length - 1, hi + 1);
         filtered.push(...rowsForSeries.slice(lo, hi + 1));
@@ -541,6 +559,7 @@
         "seriesKey",
         xLim,
         ["seriesKey", "run", "series_key", "device"],
+        filterPositiveX,
       ).data,
       yExtent,
     };
@@ -617,6 +636,7 @@
                   colorField="series_key"
                   colorDisplayField="run"
                   {xLim}
+                  {logScaleX}
                   {yExtent}
                   onSelect={handlePlotSelect}
                   onResetZoom={handleResetZoom}
@@ -658,6 +678,7 @@
                     dashField="device"
                     dashLabel="Device"
                     {xLim}
+                    {logScaleX}
                     {yExtent}
                     onSelect={handlePlotSelect}
                     onResetZoom={handleResetZoom}

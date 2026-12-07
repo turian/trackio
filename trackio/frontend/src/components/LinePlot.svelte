@@ -8,7 +8,7 @@
     createVegaViewManager,
     observeNearViewport,
   } from "../lib/chartLifecycle.js";
-  import { escapeVegaField } from "../lib/vega.js";
+  import { escapeVegaField, prepareXScale } from "../lib/vega.js";
 
   let {
     data = [],
@@ -23,6 +23,7 @@
     colorMap = {},
     title = "",
     xLim = null,
+    logScaleX = false,
     yExtent = undefined,
     onSelect = null,
     onResetZoom = null,
@@ -121,28 +122,22 @@
     );
   }
 
-  function splitData() {
-    const originalData = data.filter(
+  function splitData(sourceData = data) {
+    const originalData = sourceData.filter(
       (d) => d.data_type === "original" || !d.data_type,
     );
-    const smoothedData = data.filter((d) => d.data_type === "smoothed");
+    const smoothedData = sourceData.filter((d) => d.data_type === "smoothed");
     return { originalData, smoothedData, hasSmoothed: smoothedData.length > 0 };
   }
 
-  function computeXDomain(originalData) {
-    const xVals = originalData.map((d) => d[x]).filter((v) => v != null);
-    if (xLim) return [xLim[0], xLim[1]];
-    if (xVals.length > 0) return [Math.min(...xVals), Math.max(...xVals)];
-    return undefined;
-  }
-
-  function buildSpec() {
+  function buildSpec(preparedX = prepareXScale(data, x, xLim, logScaleX)) {
+    const plotRows = preparedX.data;
     const hasColor =
-      colorField && data.length > 0 && Object.hasOwn(data[0], colorField);
+      colorField && plotRows.length > 0 && Object.hasOwn(plotRows[0], colorField);
     const hasDash =
-      dashField && data.length > 0 && Object.hasOwn(data[0], dashField);
+      dashField && plotRows.length > 0 && Object.hasOwn(plotRows[0], dashField);
     const allRuns = hasColor
-      ? [...new Set(data.map((d) => d[colorField]))]
+      ? [...new Set(plotRows.map((d) => d[colorField]))]
       : [];
     const uniqueRuns = [...new Set(allRuns)];
     const colorDomain = uniqueRuns;
@@ -150,9 +145,8 @@
       (r) => colorMap[r] || "#999",
     );
 
-    const { originalData, smoothedData, hasSmoothed } = splitData();
+    const { originalData, smoothedData, hasSmoothed } = splitData(plotRows);
     lastHasSmoothed = hasSmoothed;
-    const xDomain = computeXDomain(originalData);
     const xVegaField = escapeVegaField(x);
     const yVegaField = escapeVegaField(y);
     const colorVegaField = escapeVegaField(colorField);
@@ -164,7 +158,8 @@
     const xEnc = {
       field: xVegaField,
       type: "quantitative",
-      scale: { zero: false, ...(xDomain ? { domain: xDomain } : {}) },
+      scale: preparedX.scale,
+      ...(preparedX.axis ? { axis: preparedX.axis } : {}),
     };
     const yEnc = {
       field: yVegaField,
@@ -265,13 +260,13 @@
       );
     } else {
       layers.push({
-        data: { name: "data_plot", values: data },
+        data: { name: "data_plot", values: plotRows },
         mark: lineMark(),
         encoding: { x: xEnc, y: yEnc, ...colorEnc, ...dashEnc },
         name: "plot",
       });
       layers.push(
-        hoverPointLayer({ data: { name: "data_plot", values: data } }, "hover_points"),
+        hoverPointLayer({ data: { name: "data_plot", values: plotRows } }, "hover_points"),
       );
     }
 
@@ -316,12 +311,14 @@
     };
   }
 
-  function getStructuralKey() {
-    const { originalData } = splitData();
-    const xDomain = computeXDomain(originalData);
+  function getStructuralKey(
+    preparedX = prepareXScale(data, x, xLim, logScaleX),
+  ) {
+    const xDomain = preparedX.scale?.domain;
     const xKey = xDomain ? `${xDomain[0]},${xDomain[1]}` : "auto";
+    const xScaleType = preparedX.useLogX ? "log" : "linear";
     const yKey = yExtent ? `${yExtent[0]},${yExtent[1]}` : "auto";
-    return `${y}\0${x}\0${colorSpecKey}\0${dashSpecKey}\0${title}\0${fullscreen}\0${!!onSelect}\0${xKey}\0${yKey}`;
+    return `${y}\0${x}\0${colorSpecKey}\0${dashSpecKey}\0${title}\0${fullscreen}\0${!!onSelect}\0${xKey}\0${xScaleType}\0${yKey}`;
   }
 
   function replaceDataset(v, name, newData) {
@@ -329,11 +326,13 @@
     v.change(name, cs);
   }
 
-  function tryIncrementalUpdate() {
+  function tryIncrementalUpdate(
+    preparedX = prepareXScale(data, x, xLim, logScaleX),
+  ) {
     const view = viewManager.current;
     if (!view) return false;
 
-    const { originalData, smoothedData, hasSmoothed } = splitData();
+    const { originalData, smoothedData, hasSmoothed } = splitData(preparedX.data);
 
     if (hasSmoothed !== lastHasSmoothed) return false;
 
@@ -342,7 +341,7 @@
         replaceDataset(view, "data_original", originalData);
         replaceDataset(view, "data_smoothed", smoothedData);
       } else {
-        replaceDataset(view, "data_plot", data);
+        replaceDataset(view, "data_plot", preparedX.data);
       }
 
       view.run();
@@ -370,8 +369,9 @@
     }
 
     const target = container;
-    const spec = buildSpec();
-    const structuralKey = getStructuralKey();
+    const preparedX = prepareXScale(data, x, xLim, logScaleX);
+    const spec = buildSpec(preparedX);
+    const structuralKey = getStructuralKey(preparedX);
 
     try {
       const result = await viewManager.replace(
@@ -400,9 +400,12 @@
           clearTimeout(debounceTimer);
           const range = value[Object.keys(value)[0]];
           if (!range || range.length !== 2) return;
+          const lo = Math.min(range[0], range[1]);
+          const hi = Math.max(range[0], range[1]);
+          if (!Number.isFinite(lo) || !Number.isFinite(hi) || lo === hi) return;
           debounceTimer = setTimeout(() => {
             lastSelectTime = Date.now();
-            onSelect(range);
+            onSelect([lo, hi]);
           }, 250);
         });
       }
@@ -418,9 +421,10 @@
       return;
     }
 
-    const structuralKey = getStructuralKey();
+    const preparedX = prepareXScale(data, x, xLim, logScaleX);
+    const structuralKey = getStructuralKey(preparedX);
     if (viewManager.current && structuralKey === lastStructuralKey) {
-      if (tryIncrementalUpdate()) return;
+      if (tryIncrementalUpdate(preparedX)) return;
     }
 
     await fullRender();
@@ -561,6 +565,7 @@
     colorSpecKey;
     dashSpecKey;
     xLim;
+    logScaleX;
     yExtent;
     title;
     fullscreen;
