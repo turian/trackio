@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { mount, unmount } from "svelte";
+import { flushSync, mount, unmount } from "svelte";
+import { SvelteMap } from "svelte/reactivity";
 import * as vega from "vega";
 import * as vegaLite from "vega-lite";
 import LinePlot from "./LinePlot.svelte";
@@ -27,7 +28,7 @@ let component;
 let target;
 let viewsToFinalize = [];
 
-function compileAndRunSpec(spec) {
+function compileAndMountSvgView(el, spec) {
   const warnings = [];
   const logger = {
     level: () => {},
@@ -39,7 +40,10 @@ function compileAndRunSpec(spec) {
     },
   };
   const compiled = vegaLite.compile(spec, { logger }).spec;
-  const view = new vega.View(vega.parse(compiled), { renderer: "none" });
+  const view = new vega.View(vega.parse(compiled), {
+    renderer: "svg",
+    container: el,
+  });
   viewsToFinalize.push(view);
   return { compiled, view, warnings };
 }
@@ -62,6 +66,21 @@ function getSceneMarkNames(view) {
   return view.scenegraph().root.items[0].items.map((m) => m.name);
 }
 
+async function hoverVoronoiPoint(container, view, predicate) {
+  const svg = container.querySelector("svg");
+  const voronoiPaths = [...svg.querySelectorAll(".hover_points_voronoi path")];
+  const match = voronoiPaths.find((pathEl) => predicate(pathEl.__data__?.datum?.datum));
+  expect(match).toBeDefined();
+  match.dispatchEvent(new MouseEvent("pointerover", { bubbles: true }));
+  await view.runAsync();
+}
+
+async function unhoverPlot(container, view) {
+  const svg = container.querySelector("svg");
+  svg.dispatchEvent(new MouseEvent("pointerout", { bubbles: true }));
+  await view.runAsync();
+}
+
 beforeEach(() => {
   vi.clearAllMocks();
   viewsToFinalize = [];
@@ -74,10 +93,10 @@ beforeEach(() => {
   );
   vi.stubGlobal("requestAnimationFrame", () => 0);
 
-  embedMock.mockImplementation(async (_el, spec) => {
-    const { compiled, view, warnings } = compileAndRunSpec(spec);
+  embedMock.mockImplementation(async (el, spec) => {
+    const { compiled, view, warnings } = compileAndMountSvgView(el, spec);
     await view.runAsync();
-    return { view, spec, compiled, warnings };
+    return { view, spec, compiled, warnings, el };
   });
 
   target = document.createElement("div");
@@ -100,8 +119,8 @@ afterEach(async () => {
 });
 
 describe("LinePlot hover curve z-order", () => {
-  it("renders the hovered curve on top of all other curves and restores normal order on unhover", async () => {
-    const data = [
+  it("brings the hovered curve to front via real pointer events, supports incremental updates, and keeps CSV/rows clean", async () => {
+    const initialData = [
       { step: 0, loss: 1.0, series_key: "run-a", run: "run-a" },
       { step: 1, loss: 0.6, series_key: "run-a", run: "run-a" },
       { step: 2, loss: 0.4, series_key: "run-a", run: "run-a" },
@@ -113,10 +132,14 @@ describe("LinePlot hover curve z-order", () => {
       { step: 2, loss: 0.3, series_key: "run-c", run: "run-c" },
     ];
 
+    const dataBox = new SvelteMap([["data", initialData]]);
+
     component = mount(LinePlot, {
       target,
       props: {
-        data,
+        get data() {
+          return dataBox.get("data");
+        },
         x: "step",
         y: "loss",
         colorField: "series_key",
@@ -126,6 +149,7 @@ describe("LinePlot hover curve z-order", () => {
           "run-b": "#3b82f6",
           "run-c": "#10b981",
         },
+        xLim: [0, 3],
         onSelect: vi.fn(),
       },
     });
@@ -134,7 +158,7 @@ describe("LinePlot hover curve z-order", () => {
       expect(embedMock).toHaveBeenCalledTimes(1);
     });
 
-    const { view, compiled, warnings } = await embedMock.mock.results[0].value;
+    const { view, compiled, warnings, el } = await embedMock.mock.results[0].value;
     expect(warnings).toEqual([]);
 
     // Single shared Voronoi mark for both point tooltip and curve z-order.
@@ -156,14 +180,8 @@ describe("LinePlot hover curve z-order", () => {
     // Before hovering, nothing is painted in the top overlay layer.
     expect(getHoveredLines(view)).toEqual([]);
 
-    // Hover the first-drawn curve (run-a, otherwise painted beneath run-b and run-c).
-    const fields = view.signal("hover_series_tuple_fields");
-    view.signal("hover_series_tuple", {
-      unit: "hover_points",
-      fields,
-      values: ["run-a"],
-    });
-    await view.runAsync();
+    // Real pointerover on the first-drawn curve (run-a) brings ONLY run-a to front.
+    await hoverVoronoiPoint(el, view, (d) => d?.series_key === "run-a");
 
     let hovered = getHoveredLines(view);
     expect(hovered).toHaveLength(1);
@@ -171,13 +189,8 @@ describe("LinePlot hover curve z-order", () => {
     expect(hovered[0].stroke).toBe("#ef4444");
     expect(hovered[0].pointCount).toBe(3);
 
-    // Switch hover to run-b without rebuilding the view.
-    view.signal("hover_series_tuple", {
-      unit: "hover_points",
-      fields,
-      values: ["run-b"],
-    });
-    await view.runAsync();
+    // Switching hover to run-b via real pointerover raises ONLY run-b without rebuilding.
+    await hoverVoronoiPoint(el, view, (d) => d?.series_key === "run-b");
 
     hovered = getHoveredLines(view);
     expect(hovered).toHaveLength(1);
@@ -185,20 +198,23 @@ describe("LinePlot hover curve z-order", () => {
     expect(hovered[0].stroke).toBe("#3b82f6");
     expect(hovered[0].pointCount).toBe(3);
 
-    // Incremental data update keeps the top hovered curve in sync without rebuilding the view.
-    const updatedData = [
-      ...data,
+    // Real component incremental update (same structural key via fixed xLim) keeps hover_line in sync.
+    dataBox.set("data", [
+      ...initialData,
       { step: 3, loss: 0.25, series_key: "run-b", run: "run-b" },
-    ];
-    view.change("data_plot", vega.changeset().remove(vega.truthy).insert(updatedData));
+    ]);
+    flushSync();
     await view.runAsync();
+    expect(embedMock).toHaveBeenCalledTimes(1);
     expect(getHoveredLines(view)[0].pointCount).toBe(4);
 
-    // Clearing hover restores normal z-order (0 overlay lines).
-    view.signal("hover_series_tuple", null);
-    await view.runAsync();
+    // Real pointerout clears hover_line and restores normal z-order.
+    await unhoverPlot(el, view);
     expect(getHoveredLines(view)).toEqual([]);
     expect(embedMock).toHaveBeenCalledTimes(1);
+
+    // Caller's data objects remain clean with no synthetic hover keys.
+    expect(Object.keys(initialData[0])).toEqual(["step", "loss", "series_key", "run"]);
   });
 
   it("raises the hovered smoothed curve above all other curves when smoothing is active", async () => {
@@ -229,7 +245,7 @@ describe("LinePlot hover curve z-order", () => {
       expect(embedMock).toHaveBeenCalledTimes(1);
     });
 
-    const { view, warnings } = await embedMock.mock.results[0].value;
+    const { view, warnings, el } = await embedMock.mock.results[0].value;
     expect(warnings).toEqual([]);
 
     const markNames = getSceneMarkNames(view);
@@ -237,13 +253,7 @@ describe("LinePlot hover curve z-order", () => {
     expect(markNames.indexOf("plot_pathgroup")).toBeLessThan(markNames.indexOf("hover_line_pathgroup"));
     expect(markNames.indexOf("hover_line_pathgroup")).toBeLessThan(markNames.indexOf("hover_points_marks"));
 
-    const fields = view.signal("hover_series_tuple_fields");
-    view.signal("hover_series_tuple", {
-      unit: "hover_points",
-      fields,
-      values: ["run-a"],
-    });
-    await view.runAsync();
+    await hoverVoronoiPoint(el, view, (d) => d?.series_key === "run-a");
 
     const hovered = getHoveredLines(view);
     expect(hovered).toHaveLength(1);
@@ -251,12 +261,11 @@ describe("LinePlot hover curve z-order", () => {
     expect(hovered[0].datum.data_type).toBe("smoothed");
     expect(hovered[0].stroke).toBe("#f97316");
 
-    view.signal("hover_series_tuple", null);
-    await view.runAsync();
+    await unhoverPlot(el, view);
     expect(getHoveredLines(view)).toEqual([]);
   });
 
-  it("raises only the hovered (color, dash) curve on comparison charts and supports dotted field names", async () => {
+  it("raises only the hovered (color, dash) curve on comparison charts with dotted/bracketed fields without mutating caller rows or CSV", async () => {
     const data = [
       { step: 0, value: 40, "run.key": "run-a", run: "run-a", "dev[0]": "gpu0" },
       { step: 1, value: 50, "run.key": "run-a", run: "run-a", "dev[0]": "gpu0" },
@@ -283,21 +292,15 @@ describe("LinePlot hover curve z-order", () => {
       expect(embedMock).toHaveBeenCalledTimes(1);
     });
 
-    const { view, compiled, warnings } = await embedMock.mock.results[0].value;
+    const { view, warnings, el } = await embedMock.mock.results[0].value;
     expect(warnings).toEqual([]);
 
-    // Verify compiled hover_series_tuple reads the synthetic alias fields, not broken escaped keys.
-    const tupleSignal = compiled.signals.find((s) => s.name === "hover_series_tuple");
-    expect(tupleSignal.on[0].update).toContain("__trackio_hover_color");
-    expect(tupleSignal.on[0].update).toContain("__trackio_hover_dash");
-
-    const fields = view.signal("hover_series_tuple_fields");
-    view.signal("hover_series_tuple", {
-      unit: "hover_points",
-      fields,
-      values: ["run-a", "gpu1"],
-    });
-    await view.runAsync();
+    // Dispatch a REAL pointerover event onto (run-a, gpu1)'s Voronoi cell.
+    await hoverVoronoiPoint(
+      el,
+      view,
+      (d) => d?.["run.key"] === "run-a" && d?.["dev[0]"] === "gpu1",
+    );
 
     const hovered = getHoveredLines(view);
     expect(hovered).toHaveLength(1);
@@ -306,6 +309,32 @@ describe("LinePlot hover curve z-order", () => {
     expect(hovered[0].stroke).toBe("#8b5cf6");
     expect(hovered[0].strokeDash).toEqual([12, 4]);
     expect(hovered[0].pointCount).toBe(2);
+
+    // Caller's row objects must NOT be polluted with synthetic alias keys.
+    expect(Object.keys(data[0])).toEqual(["step", "value", "run.key", "run", "dev[0]"]);
+
+    // Verify CSV download header contains no synthetic __trackio_hover_* columns.
+    const OriginalBlob = globalThis.Blob;
+    let capturedCsv = "";
+    vi.stubGlobal(
+      "Blob",
+      class MockBlob extends OriginalBlob {
+        constructor(parts, options) {
+          super(parts, options);
+          capturedCsv = parts.join("");
+        }
+      },
+    );
+    vi.stubGlobal("URL", {
+      createObjectURL: vi.fn(() => "blob:test"),
+      revokeObjectURL: vi.fn(),
+    });
+    const clickSpy = vi.spyOn(HTMLAnchorElement.prototype, "click").mockImplementation(() => {});
+    const csvBtn = target.querySelector('button[aria-label*="CSV"]');
+    csvBtn.click();
+    clickSpy.mockRestore();
+
+    expect(capturedCsv.split("\n")[0]).toBe("step,value,run.key,run,dev[0]");
   });
 
   it("omits hover_line when neither colorField nor dashField is present", async () => {
