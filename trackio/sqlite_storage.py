@@ -1521,14 +1521,25 @@ class SQLiteStorage:
             cursor.execute(
                 "ALTER TABLE run_revisions ADD COLUMN rev_token TEXT NOT NULL DEFAULT ''"
             )
-            cursor.execute(
-                "UPDATE run_revisions SET rev_token = hex(randomblob(16)) "
-                "WHERE rev_token = ''"
-            )
-            for trigger_name in _RUN_REVISIONS_TRIGGERS:
-                cursor.execute(f"DROP TRIGGER IF EXISTS {trigger_name}")
         except sqlite3.OperationalError:
             pass
+        cursor.execute(
+            "UPDATE run_revisions SET rev_token = hex(randomblob(16)) "
+            "WHERE rev_token = ''"
+        )
+        placeholders = ",".join("?" for _ in _RUN_REVISIONS_TRIGGERS)
+        stale_triggers = [
+            row[0]
+            for row in cursor.execute(
+                f"SELECT name, sql FROM sqlite_master "
+                f"WHERE type = 'trigger' AND tbl_name = 'metrics' "
+                f"AND name IN ({placeholders})",
+                _RUN_REVISIONS_TRIGGERS,
+            ).fetchall()
+            if not row[1] or "rev_token" not in row[1]
+        ]
+        for trigger_name in stale_triggers:
+            cursor.execute(f"DROP TRIGGER IF EXISTS {trigger_name}")
         cursor.execute(
             """
             CREATE TABLE IF NOT EXISTS run_revisions_meta (
@@ -1732,6 +1743,30 @@ class SQLiteStorage:
         return page_size
 
     @staticmethod
+    def _backup_with_deadline(
+        src_conn: sqlite3.Connection,
+        dest_conn: sqlite3.Connection,
+        *,
+        timeout: float = 30.0,
+    ) -> None:
+        """Run SQLite online backup with a bounded busy-retry deadline."""
+        deadline = time.monotonic() + timeout
+        done_status = getattr(sqlite3, "SQLITE_DONE", 101)
+
+        def _backup_progress(status: int, _remaining: int, _total: int) -> None:
+            if status == done_status:
+                return
+            if time.monotonic() > deadline:
+                raise sqlite3.OperationalError("database is locked")
+
+        src_conn.backup(
+            dest_conn,
+            pages=256,
+            sleep=0.05,
+            progress=_backup_progress,
+        )
+
+    @staticmethod
     def replace_project_db(
         project: str, source_path: str | Path, *, timeout: float = 30.0
     ) -> Path:
@@ -1800,21 +1835,8 @@ class SQLiteStorage:
                                         dest_conn.execute(
                                             "PRAGMA journal_mode = DELETE"
                                         ).fetchall()
-                                    deadline = time.monotonic() + timeout
-
-                                    def _backup_progress(
-                                        _status: int, _remaining: int, _total: int
-                                    ) -> None:
-                                        if time.monotonic() > deadline:
-                                            raise sqlite3.OperationalError(
-                                                "database is locked"
-                                            )
-
-                                    src_conn.backup(
-                                        dest_conn,
-                                        pages=256,
-                                        sleep=0.05,
-                                        progress=_backup_progress,
+                                    SQLiteStorage._backup_with_deadline(
+                                        src_conn, dest_conn, timeout=timeout
                                     )
                                     if dest_mode == "wal":
                                         try:

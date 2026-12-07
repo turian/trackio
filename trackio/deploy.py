@@ -771,7 +771,7 @@ def upload_db_to_space(project: str, space_id: str, force: bool = False) -> None
         ) as src_conn:
             dst_conn = sqlite3.connect(str(snapshot_path), timeout=30.0)
             try:
-                src_conn.backup(dst_conn)
+                SQLiteStorage._backup_with_deadline(src_conn, dst_conn, timeout=30.0)
             finally:
                 dst_conn.close()
         client.predict(

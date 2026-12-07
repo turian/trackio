@@ -1632,3 +1632,66 @@ def test_scientific_notation_numeric_run_id_matches_sqlite_cast(temp_dir, monkey
         project, [{"run": None, "run_id": 1e20}], scalar_only=True
     )
     assert [r["loss"] for r in batch[0]["logs"]] == [3.5]
+
+
+def test_backup_with_deadline_treats_sqlite_done_as_success_even_at_zero_timeout(
+    tmp_path,
+):
+    src_path = tmp_path / "src.db"
+    dst_path = tmp_path / "dst.db"
+    with sqlite3.connect(src_path) as s:
+        s.execute("CREATE TABLE t(x INT)")
+        s.execute("INSERT INTO t VALUES (123)")
+        s.commit()
+
+    src_conn = sqlite3.connect(src_path)
+    dst_conn = sqlite3.connect(dst_path)
+    try:
+        # Even with negative timeout (already past deadline), a single-step backup
+        # finishing with SQLITE_DONE must succeed instead of raising locked.
+        SQLiteStorage._backup_with_deadline(src_conn, dst_conn, timeout=-1.0)
+    finally:
+        src_conn.close()
+        dst_conn.close()
+
+    with sqlite3.connect(dst_path) as d:
+        assert d.execute("SELECT x FROM t").fetchall() == [(123,)]
+
+
+def test_ensure_run_revisions_schema_refreshes_stale_triggers_even_when_column_exists(
+    temp_dir,
+):
+    project = "stale-triggers-upgrade"
+    db_path = SQLiteStorage.init_db(project)
+
+    # Simulate an intermediate schema where rev_token column exists (empty)
+    # but a trigger still omits rev_token updates.
+    with sqlite3.connect(db_path) as conn:
+        conn.execute("DROP TRIGGER IF EXISTS trg_metrics_run_rev_update")
+        conn.execute(
+            """
+            CREATE TRIGGER trg_metrics_run_rev_update
+            AFTER UPDATE ON metrics
+            BEGIN
+                INSERT INTO run_revisions(run_id, rev) VALUES (OLD.run_id, 1)
+                ON CONFLICT(run_id) DO UPDATE SET rev = rev + 1;
+            END
+            """
+        )
+        conn.execute(
+            "INSERT INTO run_revisions(run_id, rev, rev_token) VALUES ('r1', 1, '')"
+        )
+        conn.commit()
+
+    SQLiteStorage.init_db(project)
+
+    with sqlite3.connect(db_path) as conn:
+        row = conn.execute(
+            "SELECT rev_token FROM run_revisions WHERE run_id = 'r1'"
+        ).fetchone()
+        assert row is not None and len(row[0]) == 32
+        trig_sql = conn.execute(
+            "SELECT sql FROM sqlite_master WHERE type='trigger' "
+            "AND name='trg_metrics_run_rev_update'"
+        ).fetchone()[0]
+        assert "rev_token" in trig_sql
