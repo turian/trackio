@@ -1,5 +1,6 @@
 import atexit
 import copy
+import errno
 import hashlib
 import json as json_mod
 import os
@@ -160,40 +161,75 @@ def _sqlite_uri_for_path(db_path: Path, mode: str) -> str:
     return f"{Path(os.path.abspath(db_path)).as_uri()}?mode={mode}"
 
 
-def _open_regular_file_identities() -> set[tuple[int, int, int]] | None:
-    """Return {(fd, st_dev, st_ino)} for currently open regular-file FDs, if supported."""
-    fd_dir = "/proc/self/fd" if os.path.isdir("/proc/self/fd") else "/dev/fd"
+def _open_fds_for_path(db_path: Path) -> set[tuple[int, int, int]] | None:
+    """Return {(fd, st_dev, st_ino)} for currently open regular-file FDs whose OS
+    pathname matches db_path (or db_path + ' (deleted)' on Linux), if supported."""
+    is_proc = os.path.isdir("/proc/self/fd")
+    fd_dir = "/proc/self/fd" if is_proc else "/dev/fd"
     if not os.path.isdir(fd_dir):
+        return None
+    if not is_proc and (fcntl is None or not hasattr(fcntl, "F_GETPATH")):
         return None
     try:
         entries = os.listdir(fd_dir)
     except OSError:
         return None
-    identities: set[tuple[int, int, int]] = set()
+    target_paths = {
+        os.path.abspath(db_path),
+        os.path.realpath(db_path),
+    }
+    target_deleted = {f"{p} (deleted)" for p in target_paths}
+    matched: set[tuple[int, int, int]] = set()
     for name in entries:
         try:
             fd = int(name)
             st = os.fstat(fd)
         except (ValueError, OSError):
             continue
-        if stat.S_ISREG(st.st_mode):
-            identities.add((fd, st.st_dev, st.st_ino))
-    return identities
+        if not stat.S_ISREG(st.st_mode):
+            continue
+        try:
+            if is_proc:
+                fd_path = os.readlink(f"{fd_dir}/{fd}")
+            else:
+                assert fcntl is not None
+                raw = fcntl.fcntl(fd, fcntl.F_GETPATH, b"\x00" * 1024)
+                fd_path = raw.split(b"\x00", 1)[0].decode("utf-8", "surrogateescape")
+        except OSError:
+            continue
+        if fd_path in target_paths or fd_path in target_deleted:
+            matched.add((fd, st.st_dev, st.st_ino))
+    return matched
+
+
+_FSYNC_DIR_UNSUPPORTED_ERRNOS = frozenset(
+    {
+        errno.ENOSYS,
+        errno.EINVAL,
+        errno.EBADF,
+        errno.EROFS,
+        errno.EPERM,
+        errno.EACCES,
+    }
+)
 
 
 def _fsync_dir(dir_path: Path) -> None:
-    """Sync directory metadata after atomic file replacement (POSIX best effort)."""
+    """Sync directory metadata after atomic file replacement on POSIX."""
     if not hasattr(os, "O_RDONLY"):
         return
     flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)
     try:
         dir_fd = os.open(str(dir_path), flags)
-    except OSError:
-        return
+    except OSError as exc:
+        if exc.errno in _FSYNC_DIR_UNSUPPORTED_ERRNOS:
+            return
+        raise
     try:
         os.fsync(dir_fd)
-    except OSError:
-        pass
+    except OSError as exc:
+        if exc.errno not in _FSYNC_DIR_UNSUPPORTED_ERRNOS:
+            raise
     finally:
         os.close(dir_fd)
 
@@ -240,15 +276,18 @@ def _get_or_create_persistent_conn(
                         _persistent_connection_file_ids.pop(key, None)
 
             # Verify pathname identity before AND after sqlite3.connect, and on
-            # POSIX verify via fstat of newly opened FDs that the connection
-            # actually opened that exact (st_dev, st_ino) (closing even ABA
-            # hard-link swap races). Never cache an unverified handle.
+            # POSIX verify via path-filtered fstat of open FDs for db_path that:
+            # - no newly opened FD for db_path belongs to a mismatched inode
+            #   (catching ABA swaps even if another handle also opens the path), and
+            # - either a new FD opened file_id_after OR SQLite reused an existing
+            #   deferred-close FD already open to file_id_after.
+            # Never cache an unverified handle.
             max_attempts = 5
             for _attempt in range(max_attempts):
                 file_id_before = _db_file_identity(db_path)
                 if must_exist and file_id_before is None:
                     raise FileNotFoundError(str(db_path))
-                before_fds = _open_regular_file_identities()
+                before_fds = _open_fds_for_path(db_path)
                 if must_exist:
                     try:
                         conn = sqlite3.connect(
@@ -270,9 +309,7 @@ def _get_or_create_persistent_conn(
                     conn.execute("SELECT 1")
                     file_id_after = _db_file_identity(db_path)
                     after_fds = (
-                        _open_regular_file_identities()
-                        if before_fds is not None
-                        else None
+                        _open_fds_for_path(db_path) if before_fds is not None else None
                     )
                 except BaseException:
                     try:
@@ -287,9 +324,20 @@ def _get_or_create_persistent_conn(
                     new_fd_identities = {
                         (dev, ino) for (_fd, dev, ino) in (after_fds - before_fds)
                     }
-                    fd_verified = (
-                        file_id_after is not None and file_id_after in new_fd_identities
+                    existing_fd_identities = {
+                        (dev, ino) for (_fd, dev, ino) in before_fds
+                    }
+                    no_mismatched_new_fd = all(
+                        ident == file_id_after for ident in new_fd_identities
                     )
+                    has_verified_fd = file_id_after is not None and (
+                        file_id_after in new_fd_identities
+                        or (
+                            not new_fd_identities
+                            and file_id_after in existing_fd_identities
+                        )
+                    )
+                    fd_verified = no_mismatched_new_fd and has_verified_fd
                 else:
                     fd_verified = True
                 if identities_match and fd_verified:
@@ -417,7 +465,7 @@ _RUN_REVISIONS_REQUIRED_OBJECTS = frozenset(
     }
 )
 
-_LOGS_READ_CACHE_TOKEN = tuple[int, tuple[int, int], str, int]
+_LOGS_READ_CACHE_TOKEN = tuple[int, tuple[int, int], str, int, str]
 _LOGS_READ_CACHE_KEY = tuple[str, str, int | None, bool]
 _LOGS_READ_CACHE: dict[
     _LOGS_READ_CACHE_KEY, tuple[_LOGS_READ_CACHE_TOKEN, list[dict[str, Any]]]
@@ -768,7 +816,11 @@ def _system_logs_read_cache_get(
 
 
 def _system_logs_read_cache_put(
-    db_path: Path, key: tuple[Any, ...], logs: list[dict[str, Any]]
+    db_path: Path,
+    key: tuple[Any, ...],
+    logs: list[dict[str, Any]],
+    *,
+    expected_token: tuple[int, tuple[int, int], int] | None = None,
 ) -> None:
     if not _spaces_logs_read_cache_enabled():
         return
@@ -777,8 +829,19 @@ def _system_logs_read_cache_put(
     token = _logs_read_cache_token(db_path)
     if token is None:
         return
+    if expected_token is not None and token != expected_token:
+        return
     snapshot = [{**d} for d in logs]
+    db_key = str(db_path)
     with _LOGS_READ_CACHE_LOCK:
+        if expected_token is not None:
+            current_token = (
+                _sqlite_db_invalidation_mtime_ns(db_path),
+                _db_file_identity(db_path),
+                _DB_WRITE_GENERATIONS.get(db_key, 0),
+            )
+            if current_token != expected_token:
+                return
         while len(_SYSTEM_LOGS_READ_CACHE) >= _LOGS_READ_CACHE_MAX_KEYS:
             _SYSTEM_LOGS_READ_CACHE.pop(next(iter(_SYSTEM_LOGS_READ_CACHE)))
         _SYSTEM_LOGS_READ_CACHE[key] = (token, snapshot)
@@ -1449,10 +1512,17 @@ class SQLiteStorage:
             """
             CREATE TABLE IF NOT EXISTS run_revisions (
                 run_id TEXT PRIMARY KEY,
-                rev INTEGER NOT NULL DEFAULT 0
+                rev INTEGER NOT NULL DEFAULT 0,
+                rev_token TEXT NOT NULL DEFAULT ''
             )
             """
         )
+        try:
+            cursor.execute(
+                "ALTER TABLE run_revisions ADD COLUMN rev_token TEXT NOT NULL DEFAULT ''"
+            )
+        except sqlite3.OperationalError:
+            pass
         cursor.execute(
             """
             CREATE TABLE IF NOT EXISTS run_revisions_meta (
@@ -1470,8 +1540,11 @@ class SQLiteStorage:
             CREATE TRIGGER IF NOT EXISTS trg_metrics_run_rev_insert
             AFTER INSERT ON metrics
             BEGIN
-                INSERT INTO run_revisions(run_id, rev) VALUES (NEW.run_id, 1)
-                ON CONFLICT(run_id) DO UPDATE SET rev = rev + 1;
+                INSERT INTO run_revisions(run_id, rev, rev_token)
+                VALUES (NEW.run_id, 1, hex(randomblob(16)))
+                ON CONFLICT(run_id) DO UPDATE SET
+                    rev = rev + 1,
+                    rev_token = hex(randomblob(16));
             END
             """
         )
@@ -1480,8 +1553,11 @@ class SQLiteStorage:
             CREATE TRIGGER IF NOT EXISTS trg_metrics_run_rev_delete
             AFTER DELETE ON metrics
             BEGIN
-                INSERT INTO run_revisions(run_id, rev) VALUES (OLD.run_id, 1)
-                ON CONFLICT(run_id) DO UPDATE SET rev = rev + 1;
+                INSERT INTO run_revisions(run_id, rev, rev_token)
+                VALUES (OLD.run_id, 1, hex(randomblob(16)))
+                ON CONFLICT(run_id) DO UPDATE SET
+                    rev = rev + 1,
+                    rev_token = hex(randomblob(16));
             END
             """
         )
@@ -1490,8 +1566,11 @@ class SQLiteStorage:
             CREATE TRIGGER IF NOT EXISTS trg_metrics_run_rev_update
             AFTER UPDATE ON metrics
             BEGIN
-                INSERT INTO run_revisions(run_id, rev) VALUES (OLD.run_id, 1)
-                ON CONFLICT(run_id) DO UPDATE SET rev = rev + 1;
+                INSERT INTO run_revisions(run_id, rev, rev_token)
+                VALUES (OLD.run_id, 1, hex(randomblob(16)))
+                ON CONFLICT(run_id) DO UPDATE SET
+                    rev = rev + 1,
+                    rev_token = hex(randomblob(16));
             END
             """
         )
@@ -1501,23 +1580,30 @@ class SQLiteStorage:
             AFTER UPDATE ON metrics
             WHEN NEW.run_id IS NOT OLD.run_id
             BEGIN
-                INSERT INTO run_revisions(run_id, rev) VALUES (NEW.run_id, 1)
-                ON CONFLICT(run_id) DO UPDATE SET rev = rev + 1;
+                INSERT INTO run_revisions(run_id, rev, rev_token)
+                VALUES (NEW.run_id, 1, hex(randomblob(16)))
+                ON CONFLICT(run_id) DO UPDATE SET
+                    rev = rev + 1,
+                    rev_token = hex(randomblob(16));
             END
             """
         )
         # Handle INSERT/UPDATE OR REPLACE conflict deletions even when
         # PRAGMA recursive_triggers = OFF (where AFTER DELETE does not fire).
+        # Note: a cross-run duplicate log_id under INSERT OR IGNORE also bumps
+        # the existing run's revision (conservative extra cache miss, never stale).
         cursor.execute(
             """
             CREATE TRIGGER IF NOT EXISTS trg_metrics_run_rev_before_insert_log_id
             BEFORE INSERT ON metrics
             WHEN NEW.log_id IS NOT NULL
             BEGIN
-                INSERT INTO run_revisions(run_id, rev)
-                SELECT run_id, 1 FROM metrics
+                INSERT INTO run_revisions(run_id, rev, rev_token)
+                SELECT run_id, 1, hex(randomblob(16)) FROM metrics
                 WHERE log_id = NEW.log_id AND run_id IS NOT NEW.run_id
-                ON CONFLICT(run_id) DO UPDATE SET rev = rev + 1;
+                ON CONFLICT(run_id) DO UPDATE SET
+                    rev = rev + 1,
+                    rev_token = hex(randomblob(16));
             END
             """
         )
@@ -1527,10 +1613,12 @@ class SQLiteStorage:
             BEFORE INSERT ON metrics
             WHEN NEW.id IS NOT NULL
             BEGIN
-                INSERT INTO run_revisions(run_id, rev)
-                SELECT run_id, 1 FROM metrics
+                INSERT INTO run_revisions(run_id, rev, rev_token)
+                SELECT run_id, 1, hex(randomblob(16)) FROM metrics
                 WHERE id = NEW.id AND run_id IS NOT NEW.run_id
-                ON CONFLICT(run_id) DO UPDATE SET rev = rev + 1;
+                ON CONFLICT(run_id) DO UPDATE SET
+                    rev = rev + 1,
+                    rev_token = hex(randomblob(16));
             END
             """
         )
@@ -1540,8 +1628,8 @@ class SQLiteStorage:
             BEFORE UPDATE ON metrics
             WHEN NEW.log_id IS NOT NULL OR NEW.id IS NOT OLD.id
             BEGIN
-                INSERT INTO run_revisions(run_id, rev)
-                SELECT run_id, 1 FROM metrics
+                INSERT INTO run_revisions(run_id, rev, rev_token)
+                SELECT run_id, 1, hex(randomblob(16)) FROM metrics
                 WHERE (
                     (NEW.log_id IS NOT NULL AND log_id = NEW.log_id)
                     OR (NEW.id IS NOT OLD.id AND id = NEW.id)
@@ -1549,7 +1637,9 @@ class SQLiteStorage:
                   AND id != OLD.id
                   AND run_id IS NOT OLD.run_id
                   AND run_id IS NOT NEW.run_id
-                ON CONFLICT(run_id) DO UPDATE SET rev = rev + 1;
+                ON CONFLICT(run_id) DO UPDATE SET
+                    rev = rev + 1,
+                    rev_token = hex(randomblob(16));
             END
             """
         )
@@ -1566,7 +1656,10 @@ class SQLiteStorage:
             (_RUN_REVISIONS_TABLE, _RUN_REVISIONS_META_TABLE, *_RUN_REVISIONS_TRIGGERS),
         ).fetchall()
         found = {(row[0], row[1]) for row in rows}
-        return _RUN_REVISIONS_REQUIRED_OBJECTS.issubset(found)
+        if not _RUN_REVISIONS_REQUIRED_OBJECTS.issubset(found):
+            return False
+        rev_cols = SQLiteStorage._table_columns(conn, _RUN_REVISIONS_TABLE)
+        return {"run_id", "rev", "rev_token"}.issubset(rev_cols)
 
     @staticmethod
     def _cleanup_db_sidecars(db_path: Path, *, ignore_errors: bool = True) -> None:
@@ -1581,8 +1674,20 @@ class SQLiteStorage:
 
     @staticmethod
     def _prepare_replacement_staging_db(tmp_path: Path) -> int:
-        """Validate staged upload is a healthy SQLite DB, normalize journal mode,
-        and rotate any run_revisions_meta instance_id so caches always invalidate."""
+        """Validate staged upload is a non-empty healthy SQLite DB, normalize
+        journal mode, and rotate any run_revisions_meta instance_id so caches
+        always invalidate."""
+        file_size = tmp_path.stat().st_size
+        if file_size < 100:
+            raise ValueError(
+                f"Uploaded file is not a valid SQLite database (size={file_size} bytes)"
+            )
+        with open(tmp_path, "rb") as fh:
+            header = fh.read(16)
+        if header != b"SQLite format 3\x00":
+            raise ValueError(
+                "Uploaded file is not a valid SQLite database (invalid header)"
+            )
         conn = sqlite3.connect(str(tmp_path), timeout=30.0)
         try:
             try:
@@ -1621,13 +1726,16 @@ class SQLiteStorage:
         return page_size
 
     @staticmethod
-    def replace_project_db(project: str, source_path: str | Path) -> Path:
+    def replace_project_db(
+        project: str, source_path: str | Path, *, timeout: float = 30.0
+    ) -> Path:
         """Atomically replace a project's SQLite database file and invalidate caches.
 
         Validates the uploaded file before touching the destination. When a
-        healthy destination DB already exists, uses SQLite's online backup API so
-        replacement participates in SQLite's own locking and WAL/rollback-journal
-        protocol (never exposing a new .db file beside an old journal or WAL).
+        healthy destination DB already exists, uses SQLite's online backup API
+        with a bounded deadline so replacement participates in SQLite's own
+        locking and WAL/rollback-journal protocol (never exposing a new .db file
+        beside an old journal or WAL, and never blocking past `timeout`).
         When creating a new DB or repairing a corrupted non-SQLite destination,
         atomically renames the synced staging file and fsyncs the parent directory.
         """
@@ -1652,11 +1760,11 @@ class SQLiteStorage:
                     if db_path.exists():
                         src_conn = sqlite3.connect(
                             _sqlite_uri_for_path(tmp_path, "ro"),
-                            timeout=30.0,
+                            timeout=timeout,
                             uri=True,
                         )
                         try:
-                            dest_conn = sqlite3.connect(str(db_path), timeout=30.0)
+                            dest_conn = sqlite3.connect(str(db_path), timeout=timeout)
                             dest_corrupt = False
                             try:
                                 try:
@@ -1686,7 +1794,22 @@ class SQLiteStorage:
                                         dest_conn.execute(
                                             "PRAGMA journal_mode = DELETE"
                                         ).fetchall()
-                                    src_conn.backup(dest_conn)
+                                    deadline = time.monotonic() + timeout
+
+                                    def _backup_progress(
+                                        _status: int, _remaining: int, _total: int
+                                    ) -> None:
+                                        if time.monotonic() > deadline:
+                                            raise sqlite3.OperationalError(
+                                                "database is locked"
+                                            )
+
+                                    src_conn.backup(
+                                        dest_conn,
+                                        pages=256,
+                                        sleep=0.05,
+                                        progress=_backup_progress,
+                                    )
                                     if dest_mode == "wal":
                                         try:
                                             dest_conn.execute(
@@ -2106,11 +2229,17 @@ class SQLiteStorage:
     def _read_table_rows(db_path: Path, table: str) -> list[dict[str, object]]:
         try:
             with SQLiteStorage._get_connection(
-                db_path, timeout=5.0, configure_pragmas=False
+                db_path,
+                timeout=5.0,
+                configure_pragmas=False,
+                must_exist=True,
+                read_only=True,
             ) as conn:
                 cursor = conn.cursor()
                 cursor.execute(f"SELECT * FROM {table}")
                 return [dict(row) for row in cursor.fetchall()]
+        except FileNotFoundError:
+            raise
         except Exception:
             return []
 
@@ -3190,6 +3319,7 @@ class SQLiteStorage:
         if cached is not None:
             return cached
 
+        token_before = _logs_read_cache_token(db_path)
         try:
             with SQLiteStorage._get_connection(
                 db_path,
@@ -3207,7 +3337,10 @@ class SQLiteStorage:
                     logs = SQLiteStorage._fetch_system_logs_with_cursor(
                         cursor, run_identity, max_points
                     )
-                _system_logs_read_cache_put(db_path, cache_key, logs)
+                if token_before is not None:
+                    _system_logs_read_cache_put(
+                        db_path, cache_key, logs, expected_token=token_before
+                    )
         except FileNotFoundError:
             return []
         except sqlite3.OperationalError as e:
@@ -3237,6 +3370,7 @@ class SQLiteStorage:
             ]
 
         out: list[dict[str, Any]] = []
+        token_before = _logs_read_cache_token(db_path)
         try:
             with SQLiteStorage._get_connection(
                 db_path,
@@ -3270,7 +3404,10 @@ class SQLiteStorage:
                         logs = SQLiteStorage._fetch_system_logs_with_cursor(
                             cursor, run_identity, max_points
                         )
-                    _system_logs_read_cache_put(db_path, cache_key, logs)
+                    if token_before is not None:
+                        _system_logs_read_cache_put(
+                            db_path, cache_key, logs, expected_token=token_before
+                        )
                     out.append(
                         {
                             "run": run,
@@ -3848,7 +3985,18 @@ class SQLiteStorage:
                     for run, run_id in run_specs:
                         if supports_run_ids:
                             if run_id is not None:
-                                resolved_identities.append(("run_id", str(run_id)))
+                                if isinstance(run_id, str):
+                                    norm_run_id = run_id
+                                else:
+                                    cast_row = cursor.execute(
+                                        "SELECT CAST(? AS TEXT)", (run_id,)
+                                    ).fetchone()
+                                    norm_run_id = (
+                                        str(cast_row[0])
+                                        if cast_row is not None
+                                        else str(run_id)
+                                    )
+                                resolved_identities.append(("run_id", norm_run_id))
                             elif run is not None:
                                 if run not in name_resolution_cache:
                                     cursor.execute(
@@ -3876,13 +4024,24 @@ class SQLiteStorage:
                                 resolved_identities.append(None)
                         else:
                             resolved = run if run is not None else run_id
-                            resolved_identities.append(
-                                ("run_name", str(resolved))
-                                if resolved is not None
-                                else None
-                            )
+                            if resolved is None:
+                                resolved_identities.append(None)
+                            elif isinstance(resolved, str):
+                                resolved_identities.append(("run_name", resolved))
+                            else:
+                                cast_row = cursor.execute(
+                                    "SELECT CAST(? AS TEXT)", (resolved,)
+                                ).fetchone()
+                                resolved_identities.append(
+                                    (
+                                        "run_name",
+                                        str(cast_row[0])
+                                        if cast_row is not None
+                                        else str(resolved),
+                                    )
+                                )
 
-                    revs: dict[str, int] = {}
+                    revs: dict[str, tuple[int, str]] = {}
                     db_instance_id: str | None = None
                     can_use_cache = (
                         has_rev_schema
@@ -3911,11 +4070,11 @@ class SQLiteStorage:
                             chunk = unique_run_ids[start : start + _SQL_IN_CHUNK]
                             placeholders = ",".join("?" for _ in chunk)
                             for row in cursor.execute(
-                                f"SELECT run_id, rev FROM {_RUN_REVISIONS_TABLE} "
+                                f"SELECT run_id, rev, rev_token FROM {_RUN_REVISIONS_TABLE} "
                                 f"WHERE run_id IN ({placeholders})",
                                 chunk,
                             ):
-                                revs[str(row[0])] = row[1]
+                                revs[str(row[0])] = (row[1], str(row[2]))
 
                     fetched_in_batch: dict[tuple[str, str], list[dict[str, Any]]] = {}
                     for index, identity in enumerate(resolved_identities):
@@ -3926,12 +4085,13 @@ class SQLiteStorage:
                         if can_use_cache and identity[0] == "run_id":
                             assert file_id_before is not None
                             assert db_instance_id is not None
-                            rev = revs.get(identity[1], 0)
+                            rev, rev_token = revs.get(identity[1], (0, ""))
                             token: _LOGS_READ_CACHE_TOKEN = (
                                 epoch_before,
                                 file_id_before,
                                 db_instance_id,
                                 rev,
+                                rev_token,
                             )
                             cache_key = _logs_read_cache_key(
                                 db_path,
@@ -5441,7 +5601,7 @@ class SQLiteStorage:
                             return False
 
                         with SQLiteStorage._get_connection(
-                            target_db_path
+                            target_db_path, must_exist=True
                         ) as target_conn:
                             target_cursor = target_conn.cursor()
 

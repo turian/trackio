@@ -1,3 +1,4 @@
+import errno
 import os
 import sqlite3
 import subprocess
@@ -706,12 +707,18 @@ def test_replace_project_db_uses_sqlite_backup_handles_wal_hot_journal_and_valid
     wal_path.write_bytes(wal_bytes)
     assert wal_path.exists()
 
-    # 1. Uploading a non-SQLite file must be rejected BEFORE touching db_path,
-    # leaving the healthy DB and its WAL intact.
+    # 1. Uploading a non-SQLite or zero-byte file must be rejected BEFORE
+    # touching db_path, leaving the healthy DB and its WAL intact.
     bad_upload = tmp_path / "not-a-db.bin"
     bad_upload.write_bytes(b"definitely-not-a-sqlite-database")
     with pytest.raises(ValueError, match="valid SQLite database"):
         SQLiteStorage.replace_project_db(project, bad_upload)
+
+    empty_upload = tmp_path / "empty.db"
+    empty_upload.write_bytes(b"")
+    with pytest.raises(ValueError, match="valid SQLite database"):
+        SQLiteStorage.replace_project_db(project, empty_upload)
+
     assert [
         r["loss"]
         for r in SQLiteStorage.get_logs(project, run_id="id1", scalar_only=True)
@@ -768,12 +775,17 @@ def test_replace_project_db_uses_sqlite_backup_handles_wal_hot_journal_and_valid
     ] == [42.0]
 
 
+@pytest.mark.skipif(
+    sys.platform == "win32",
+    reason="Windows forbids os.replace over an open SQLite file handle",
+)
 def test_spaces_persistent_conn_detects_aba_rename_and_fails_closed(
     temp_dir, tmp_path, monkeypatch
 ):
     monkeypatch.setenv("SYSTEM", "spaces")
     monkeypatch.delenv("TRACKIO_DISABLE_LOGS_CACHE", raising=False)
     project = "aba-rename-spaces"
+    extra_handles: list[object] = []
     try:
         SQLiteStorage.log(project, "r", {"loss": 1.0}, step=0, run_id="id1")
         db_path = SQLiteStorage.get_project_db_path(project)
@@ -802,8 +814,9 @@ def test_spaces_persistent_conn_detects_aba_rename_and_fails_closed(
             ss.TRACKIO_DIR = orig_ss_dir
             trackio.utils.TRACKIO_DIR = orig_u_dir
 
-        # Simulate ABA attack: before stat sees A, then B replaces db_path,
-        # sqlite3.connect opens B, then A is restored before the second stat!
+        # Simulate ABA attack WITH an unrelated read handle opened to A right
+        # after restoring A: before stat sees A, B replaces db_path, connect
+        # opens B, A is restored, and an unrelated handle opens A!
         orig_connect = sqlite3.connect
         aba_done = {"done": False}
 
@@ -813,13 +826,14 @@ def test_spaces_persistent_conn_detects_aba_rename_and_fails_closed(
                 os.replace(b_db, db_path)
                 conn = orig_connect(target, *args, **kwargs)
                 os.replace(a_link, db_path)
+                extra_handles.append(open(db_path, "rb"))
                 return conn
             return orig_connect(target, *args, **kwargs)
 
         monkeypatch.setattr(sqlite3, "connect", aba_connect)
 
-        # Must detect that the opened FD belongs to B (not A), discard B, reopen A,
-        # and return A's data [1.0] — never permanently caching B under A's identity!
+        # Must still detect B's mismatched FD for db_path despite the unrelated
+        # handle to A, discard B, reopen A, and serve A's data [1.0].
         assert [
             r["loss"]
             for r in SQLiteStorage.get_logs(project, run_id="id1", scalar_only=True)
@@ -847,9 +861,15 @@ def test_spaces_persistent_conn_detects_aba_rename_and_fails_closed(
             ss._get_or_create_persistent_conn(db_path, must_exist=True)
         assert str(db_path) not in ss._persistent_connections
     finally:
+        for fh in extra_handles:
+            fh.close()
         ss._close_all_persistent_connections()
 
 
+@pytest.mark.skipif(
+    sys.platform == "win32",
+    reason="Windows forbids os.replace over an open SQLite file handle",
+)
 def test_spaces_persistent_conn_recovers_from_toctou_rename_during_open(
     temp_dir, tmp_path, monkeypatch
 ):
@@ -1061,6 +1081,10 @@ def test_concurrent_unlink_does_not_recreate_deleted_project_locally(
     assert not db_path.exists()
 
 
+@pytest.mark.skipif(
+    sys.platform == "win32",
+    reason="Windows forbids os.replace over an open SQLite file handle",
+)
 def test_spaces_persistent_conn_reopens_after_external_rename(
     temp_dir, tmp_path, monkeypatch
 ):
@@ -1152,6 +1176,10 @@ def test_mutating_nested_returned_metrics_does_not_corrupt_cache(temp_dir, monke
     assert second[0]["hist"]["values"] == [3]
 
 
+@pytest.mark.skipif(
+    sys.platform == "win32",
+    reason="Windows forbids os.replace over an open SQLite file handle",
+)
 def test_spaces_system_logs_cache_invalidates_on_external_replace_same_mtime(
     temp_dir, tmp_path, monkeypatch
 ):
@@ -1398,3 +1426,209 @@ def test_deploy_upload_db_to_space_snapshots_uncheckpointed_wal(temp_dir, monkey
         writer.close()
 
     assert captured["losses"] == [1.0, 7.5]
+
+
+def test_spaces_persistent_conn_accepts_sqlite_deferred_close_fd_reuse(
+    temp_dir, monkeypatch
+):
+    monkeypatch.setenv("SYSTEM", "spaces")
+    monkeypatch.setenv("TRACKIO_SQLITE_LOCKING_MODE", "NORMAL")
+    monkeypatch.setenv("TRACKIO_SQLITE_JOURNAL_MODE", "DELETE")
+    project = "deferred-fd-reuse"
+    reader = None
+    try:
+        SQLiteStorage.log(project, "r", {"loss": 1.0}, step=0, run_id="id1")
+        db_path = SQLiteStorage.get_project_db_path(project)
+        ss._close_persistent_connection(db_path)
+
+        # Hold a read transaction open on a rollback-journal DB, then open and
+        # close a second rw connection so SQLite defers closing its FD.
+        reader = sqlite3.connect(db_path)
+        reader.execute("BEGIN")
+        reader.execute("SELECT COUNT(*) FROM metrics").fetchall()
+        temp_conn = sqlite3.connect(ss._sqlite_uri_for_path(db_path, "rw"), uri=True)
+        temp_conn.execute("SELECT 1").fetchall()
+        temp_conn.close()
+
+        # Requesting a fresh Spaces persistent connection while reader is active
+        # must succeed even when SQLite reuses the deferred-close descriptor.
+        assert [
+            r["loss"]
+            for r in SQLiteStorage.get_logs(project, run_id="id1", scalar_only=True)
+        ] == [1.0]
+    finally:
+        if reader is not None:
+            reader.rollback()
+            reader.close()
+        ss._close_all_persistent_connections()
+
+
+def test_restore_own_backup_then_rewrite_same_rev_invalidates_cache(
+    temp_dir, tmp_path, monkeypatch
+):
+    monkeypatch.delenv("SYSTEM", raising=False)
+    monkeypatch.delenv("TRACKIO_DISABLE_LOGS_CACHE", raising=False)
+    project = "own-backup-same-rev"
+    SQLiteStorage.log(project, "r", {"loss": 0.0}, step=0, run_id="id1")
+    db_path = SQLiteStorage.get_project_db_path(project)
+
+    # Back up the project DB at rev=1 (same instance_id!)
+    backup_path = tmp_path / "own_backup.db"
+    src = sqlite3.connect(db_path)
+    bak = sqlite3.connect(backup_path)
+    try:
+        src.backup(bak)
+    finally:
+        src.close()
+        bak.close()
+
+    # Update metric to 1.0 (rev=2, token=T2) and warm cache
+    with sqlite3.connect(db_path) as conn:
+        conn.execute(
+            "UPDATE metrics SET metrics = ? WHERE run_id = 'id1'",
+            (orjson.dumps({"loss": 1.0}).decode(),),
+        )
+        conn.commit()
+    assert [
+        r["loss"]
+        for r in SQLiteStorage.get_logs(project, run_id="id1", scalar_only=True)
+    ] == [1.0]
+
+    # Restore own backup in-place (same inode, same instance_id, rev=1),
+    # then update metric to 2.0 (reusing rev=2, but fresh random rev_token!)
+    bak = sqlite3.connect(backup_path)
+    dst = sqlite3.connect(db_path)
+    try:
+        bak.backup(dst)
+    finally:
+        bak.close()
+        dst.close()
+    with sqlite3.connect(db_path) as conn:
+        conn.execute(
+            "UPDATE metrics SET metrics = ? WHERE run_id = 'id1'",
+            (orjson.dumps({"loss": 2.0}).decode(),),
+        )
+        conn.commit()
+
+    assert [
+        r["loss"]
+        for r in SQLiteStorage.get_logs(project, run_id="id1", scalar_only=True)
+    ] == [2.0]
+
+
+@pytest.mark.skipif(
+    sys.platform == "win32",
+    reason="Windows forbids os.replace over an open SQLite file handle",
+)
+def test_spaces_system_logs_concurrent_replace_does_not_cache_stale_under_new_inode(
+    temp_dir, tmp_path, monkeypatch
+):
+    monkeypatch.setenv("SYSTEM", "spaces")
+    monkeypatch.delenv("TRACKIO_DISABLE_LOGS_CACHE", raising=False)
+    project = "sys-race-put-spaces"
+    try:
+        SQLiteStorage.bulk_log_system(project, "r", [{"gpu/util": 10.0}], run_id="id1")
+        db_path = SQLiteStorage.get_project_db_path(project)
+
+        alt_dir = tmp_path / "sys-race-ext"
+        alt_dir.mkdir()
+        orig_ss_dir = ss.TRACKIO_DIR
+        orig_u_dir = trackio.utils.TRACKIO_DIR
+        try:
+            ss.TRACKIO_DIR = alt_dir
+            trackio.utils.TRACKIO_DIR = alt_dir
+            SQLiteStorage.bulk_log_system(
+                project, "r", [{"gpu/util": 95.0}], run_id="id1"
+            )
+            src_db = SQLiteStorage.get_project_db_path(project)
+            ss._close_persistent_connection(src_db)
+        finally:
+            ss.TRACKIO_DIR = orig_ss_dir
+            trackio.utils.TRACKIO_DIR = orig_u_dir
+
+        # Swap A -> B right after fetching rows from A, before cache put
+        orig_fetch = SQLiteStorage._fetch_system_logs_with_cursor
+        swapped = {"done": False}
+
+        def racing_fetch(*args, **kwargs):
+            rows = orig_fetch(*args, **kwargs)
+            if not swapped["done"]:
+                swapped["done"] = True
+                os.replace(src_db, db_path)
+            return rows
+
+        monkeypatch.setattr(
+            SQLiteStorage,
+            "_fetch_system_logs_with_cursor",
+            staticmethod(racing_fetch),
+        )
+
+        # First call returns A's snapshot [10.0], must NOT cache it under B's token
+        assert [
+            r["gpu/util"] for r in SQLiteStorage.get_system_logs(project, run_id="id1")
+        ] == [10.0]
+        # Second call must read B and return [95.0]
+        assert [
+            r["gpu/util"] for r in SQLiteStorage.get_system_logs(project, run_id="id1")
+        ] == [95.0]
+    finally:
+        ss._close_all_persistent_connections()
+
+
+def test_replace_project_db_respects_timeout_under_rollback_reader(temp_dir, tmp_path):
+    project = "replace-timeout-proj"
+    SQLiteStorage.log(project, "r", {"loss": 1.0}, step=0, run_id="id1")
+    db_path = SQLiteStorage.get_project_db_path(project)
+    with sqlite3.connect(db_path) as c:
+        c.execute("PRAGMA journal_mode = DELETE").fetchall()
+
+    alt_dir = tmp_path / "alt-timeout"
+    alt_dir.mkdir()
+    orig_ss_dir = ss.TRACKIO_DIR
+    orig_u_dir = trackio.utils.TRACKIO_DIR
+    try:
+        ss.TRACKIO_DIR = alt_dir
+        trackio.utils.TRACKIO_DIR = alt_dir
+        SQLiteStorage.log(project, "r", {"loss": 99.0}, step=0, run_id="id1")
+        src_db = SQLiteStorage.get_project_db_path(project)
+    finally:
+        ss.TRACKIO_DIR = orig_ss_dir
+        trackio.utils.TRACKIO_DIR = orig_u_dir
+
+    reader = sqlite3.connect(db_path)
+    try:
+        reader.execute("BEGIN")
+        reader.execute("SELECT * FROM metrics").fetchall()
+        with pytest.raises(sqlite3.OperationalError, match="locked"):
+            SQLiteStorage.replace_project_db(project, src_db, timeout=0.15)
+    finally:
+        reader.rollback()
+        reader.close()
+
+
+def test_fsync_dir_propagates_eio(tmp_path, monkeypatch):
+    if not hasattr(os, "O_RDONLY"):
+        pytest.skip("POSIX only")
+    orig_fsync = os.fsync
+
+    def failing_fsync(fd):
+        raise OSError(errno.EIO, "Input/output error")
+
+    monkeypatch.setattr(os, "fsync", failing_fsync)
+    try:
+        with pytest.raises(OSError) as exc_info:
+            ss._fsync_dir(tmp_path)
+        assert exc_info.value.errno == errno.EIO
+    finally:
+        monkeypatch.setattr(os, "fsync", orig_fsync)
+
+
+def test_scientific_notation_numeric_run_id_matches_sqlite_cast(temp_dir, monkeypatch):
+    monkeypatch.delenv("TRACKIO_DISABLE_LOGS_CACHE", raising=False)
+    project = "sci-run-id-proj"
+    SQLiteStorage.log(project, "r", {"loss": 3.5}, step=0, run_id="1.0e+20")
+
+    batch = SQLiteStorage.get_logs_batch(
+        project, [{"run": None, "run_id": 1e20}], scalar_only=True
+    )
+    assert [r["loss"] for r in batch[0]["logs"]] == [3.5]
