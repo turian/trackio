@@ -1261,6 +1261,124 @@ def test_import_from_parquet_omits_sparse_nulls_and_preserves_falsy_and_nested_v
     assert "train/loss" not in logs_b[0]
 
 
+def test_import_from_parquet_preserves_explicit_nulls_while_omitting_padding(
+    temp_dir, monkeypatch
+):
+    import pyarrow.parquet as pq
+
+    project = "proj_explicit_nulls"
+    SQLiteStorage.bulk_log(
+        project,
+        "run_a",
+        [{"loss": None}, {"loss": 0.5}],
+        steps=[0, 1],
+        config={"_Group": None, "schedule": None},
+        run_id="rid_a",
+    )
+    SQLiteStorage.bulk_log(
+        project,
+        "run_b",
+        [{"other_metric": 1.0}],
+        steps=[0],
+        config={"_Group": "exp-1", "lr": 1e-3},
+        run_id="rid_b",
+    )
+    SQLiteStorage.bulk_log_system(
+        project,
+        "run_a",
+        [{"gpu/0/temp": None}, {"gpu/0/temp": 62.0}],
+        run_id="rid_a",
+    )
+    SQLiteStorage.bulk_log_system(
+        project,
+        "run_b",
+        [{"cpu/0/util": 25.0}],
+        run_id="rid_b",
+    )
+
+    monkeypatch.setattr(SQLiteStorage, "_dataset_import_attempted", True)
+    SQLiteStorage.export_to_parquet()
+
+    static_dir = Path(temp_dir) / "static_export"
+    SQLiteStorage.export_for_static_space(project, static_dir)
+    for static_pq in [
+        static_dir / "metrics.parquet",
+        static_dir / "aux" / "system_metrics.parquet",
+        static_dir / "aux" / "configs.parquet",
+    ]:
+        assert (
+            "__trackio_null_keys__" not in pq.ParquetFile(static_pq).schema_arrow.names
+        )
+
+    db_path = SQLiteStorage.get_project_db_path(project)
+    os.unlink(db_path)
+
+    SQLiteStorage.import_from_parquet()
+
+    loss_values = SQLiteStorage.get_metric_values(project, "run_a", "loss")
+    assert [(row["step"], row["value"]) for row in loss_values] == [
+        (0, None),
+        (1, 0.5),
+    ]
+    assert SQLiteStorage.get_metric_values(project, "run_a", "other_metric") == []
+    assert SQLiteStorage.get_metric_values(project, "run_b", "loss") == []
+
+    assert SQLiteStorage.get_run_config(project, "run_a") == {
+        "_Group": None,
+        "schedule": None,
+    }
+    assert SQLiteStorage.get_run_config(project, "run_b") == {
+        "_Group": "exp-1",
+        "lr": 1e-3,
+    }
+
+    sys_a = SQLiteStorage.get_system_logs(project, "run_a")
+    assert len(sys_a) == 2
+    assert sys_a[0]["gpu/0/temp"] is None
+    assert "cpu/0/util" not in sys_a[0]
+    assert sys_a[1]["gpu/0/temp"] == 62.0
+    assert "cpu/0/util" not in sys_a[1]
+    assert SQLiteStorage.get_all_system_metrics_for_run(project, run="run_a") == [
+        "gpu/0/temp"
+    ]
+    assert SQLiteStorage.get_all_system_metrics_for_run(project, run="run_b") == [
+        "cpu/0/util"
+    ]
+
+
+def test_import_from_parquet_legacy_flattened_without_null_keys_omits_nulls(temp_dir):
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    project = "proj_legacy_flattened"
+    parquet_path = Path(temp_dir) / f"{project}.parquet"
+    table = pa.table(
+        {
+            "id": pa.array([1, 2], type=pa.int64()),
+            "run_id": pa.array(["rid1", "rid1"], type=pa.string()),
+            "timestamp": pa.array(
+                ["2026-01-01T00:00:00+00:00", "2026-01-01T00:00:01+00:00"],
+                type=pa.string(),
+            ),
+            "run_name": pa.array(["run1", "run1"], type=pa.string()),
+            "step": pa.array([0, 1], type=pa.int64()),
+            "loss": pa.array([0.5, 0.25], type=pa.float64()),
+            "sparse_audio": pa.array(
+                [None, {"_type": "trackio.audio", "caption": None}],
+                type=pa.struct([("_type", pa.string()), ("caption", pa.string())]),
+            ),
+        }
+    )
+    pq.write_table(table, parquet_path)
+
+    SQLiteStorage.import_from_parquet()
+
+    logs = SQLiteStorage.get_logs(project, run="run1")
+    assert len(logs) == 2
+    assert set(logs[0].keys()) == {"loss", "timestamp", "step"}
+    assert logs[1]["sparse_audio"] == {"_type": "trackio.audio", "caption": None}
+
+
 def test_import_from_parquet_sparse_wide_table_stays_compact(temp_dir, monkeypatch):
     project = "proj_sparse_wide"
     metrics_list = []
@@ -1361,38 +1479,196 @@ def test_import_from_parquet_legacy_json_column_and_empty_table(temp_dir):
     assert SQLiteStorage.get_logs(project, run="run1") == []
 
 
-def test_rows_to_sql_table_rows_omits_none_values():
-    rows: list[dict[str, object]] = [
+def test_import_from_parquet_handles_sparse_string_view_columns(temp_dir):
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    project = "proj_string_view"
+    parquet_path = Path(temp_dir) / f"{project}.parquet"
+    table = pa.table(
         {
-            "id": 1,
-            "run_id": "r1",
-            "timestamp": "2026-01-01T00:00:00+00:00",
-            "run_name": "run1",
-            "step": 0,
-            "loss": 0.25,
-            "zero": 0,
-            "zero_f": 0.0,
-            "flag": False,
-            "empty": "",
-            "nan_metric": float("nan"),
-            "media": {"_type": "trackio.audio", "caption": None},
-            "absent_a": None,
-            "absent_b": None,
+            "id": pa.array([1, 2], type=pa.int64()),
+            "run_id": pa.array(["rid1", "rid1"], type=pa.string()),
+            "timestamp": pa.array(
+                ["2026-01-01T00:00:00+00:00", "2026-01-01T00:00:01+00:00"],
+                type=pa.string(),
+            ),
+            "run_name": pa.array(["run1", "run1"], type=pa.string()),
+            "step": pa.array([0, 1], type=pa.int64()),
+            "sv_scalar": pa.array(["ok", None], type=pa.string_view()),
+            "sv_list": pa.array([None, ["a", "b"]], type=pa.list_(pa.string_view())),
+            "sv_struct": pa.array(
+                [{"label": "hi"}, None],
+                type=pa.struct([("label", pa.string_view())]),
+            ),
         }
-    ]
-    sql_rows = SQLiteStorage._rows_to_sql_table_rows(
-        rows,
-        json_col="metrics",
-        structural_cols=["id", "run_id", "timestamp", "run_name", "step"],
     )
-    assert len(sql_rows) == 1
-    parsed = orjson.loads(sql_rows[0]["metrics"])
-    assert "absent_a" not in parsed
-    assert "absent_b" not in parsed
-    assert parsed["loss"] == 0.25
-    assert parsed["zero"] == 0
-    assert parsed["zero_f"] == 0.0
-    assert parsed["flag"] is False
-    assert parsed["empty"] == ""
-    assert parsed["nan_metric"] == "NaN"
-    assert parsed["media"] == {"_type": "trackio.audio", "caption": None}
+    pq.write_table(table, parquet_path)
+
+    SQLiteStorage.import_from_parquet()
+
+    logs = SQLiteStorage.get_logs(project, run="run1")
+    assert len(logs) == 2
+    assert logs[0]["sv_scalar"] == "ok"
+    assert logs[0]["sv_struct"] == {"label": "hi"}
+    assert "sv_list" not in logs[0]
+    assert logs[1]["sv_list"] == ["a", "b"]
+    assert "sv_scalar" not in logs[1]
+    assert "sv_struct" not in logs[1]
+
+
+def test_import_from_parquet_rejects_duplicate_columns_and_preserves_existing_data(
+    temp_dir,
+):
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    project = "proj_dup_cols"
+    SQLiteStorage.bulk_log(
+        project, "seed_run", [{"loss": 1.25}], steps=[0], run_id="seed_rid"
+    )
+    parquet_path = Path(temp_dir) / f"{project}.parquet"
+
+    dup_table = pa.Table.from_arrays(
+        [
+            pa.array([1], type=pa.int64()),
+            pa.array(["a"], type=pa.string()),
+            pa.array(["b"], type=pa.string()),
+            pa.array(["2026-01-01T00:00:00+00:00"], type=pa.string()),
+            pa.array(["r1"], type=pa.string()),
+            pa.array([0], type=pa.int64()),
+            pa.array([3.0], type=pa.float64()),
+            pa.array([12.0], type=pa.float64()),
+        ],
+        names=[
+            "id",
+            "run_id",
+            "run_id",
+            "timestamp",
+            "run_name",
+            "step",
+            "loss",
+            "loss",
+        ],
+    )
+    pq.write_table(dup_table, parquet_path)
+
+    with pytest.raises(ValueError, match="Duplicate column names"):
+        SQLiteStorage.import_from_parquet()
+
+    seed_logs = SQLiteStorage.get_logs(project, run="seed_run")
+    assert len(seed_logs) == 1
+    assert seed_logs[0]["loss"] == 1.25
+
+    empty_dup_table = pa.Table.from_arrays(
+        [
+            pa.array([], type=pa.int64()),
+            pa.array([], type=pa.string()),
+            pa.array([], type=pa.string()),
+        ],
+        names=["id", "loss", "loss"],
+    )
+    pq.write_table(empty_dup_table, parquet_path)
+
+    with pytest.raises(ValueError, match="Duplicate column names"):
+        SQLiteStorage.import_from_parquet()
+
+    seed_logs_after_empty = SQLiteStorage.get_logs(project, run="seed_run")
+    assert len(seed_logs_after_empty) == 1
+    assert seed_logs_after_empty[0]["loss"] == 1.25
+
+
+def test_import_parquet_json_table_multi_batch_and_rollback(temp_dir):
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    project = "proj_multibatch"
+    SQLiteStorage.bulk_log(
+        project, "seed_run", [{"loss": 9.5}], steps=[0], run_id="seed_rid"
+    )
+    db_path = SQLiteStorage.get_project_db_path(project)
+    parquet_path = Path(temp_dir) / f"{project}.parquet"
+
+    good_table = pa.table(
+        {
+            "id": pa.array([1, 2, 3, 4, 5], type=pa.int64()),
+            "run_id": pa.array(["r1"] * 5, type=pa.string()),
+            "timestamp": pa.array(
+                [f"2026-01-01T00:00:0{i}+00:00" for i in range(5)], type=pa.string()
+            ),
+            "run_name": pa.array(["run1"] * 5, type=pa.string()),
+            "step": pa.array([0, 1, 2, 3, 4], type=pa.int64()),
+            "loss": pa.array([1.0, 0.8, 0.6, 0.4, 0.2], type=pa.float64()),
+            "eval_acc": pa.array([None, 0.5, None, None, 0.9], type=pa.float64()),
+        }
+    )
+    pq.write_table(good_table, parquet_path)
+
+    structural_cols = [
+        "id",
+        "run_id",
+        "timestamp",
+        "run_name",
+        "step",
+        "log_id",
+        "space_id",
+    ]
+    columns = [
+        "id",
+        "run_id",
+        "timestamp",
+        "run_name",
+        "step",
+        "metrics",
+        "log_id",
+        "space_id",
+    ]
+
+    SQLiteStorage._import_parquet_json_table(
+        parquet_path,
+        db_path,
+        project,
+        "metrics",
+        json_col="metrics",
+        structural_cols=structural_cols,
+        columns=columns,
+        batch_size=2,
+    )
+
+    logs = SQLiteStorage.get_logs(project, run="run1")
+    assert [row["step"] for row in logs] == [0, 1, 2, 3, 4]
+    assert [row["loss"] for row in logs] == [1.0, 0.8, 0.6, 0.4, 0.2]
+    assert [
+        (row["step"], row["value"])
+        for row in SQLiteStorage.get_metric_values(project, "run1", "eval_acc")
+    ] == [(1, 0.5), (4, 0.9)]
+
+    bad_table = pa.table(
+        {
+            "id": pa.array([1, 2, 3], type=pa.int64()),
+            "run_id": pa.array(["r2", "r2", None], type=pa.string()),
+            "timestamp": pa.array(
+                [f"2026-01-01T00:01:0{i}+00:00" for i in range(3)], type=pa.string()
+            ),
+            "run_name": pa.array(["run2"] * 3, type=pa.string()),
+            "step": pa.array([0, 1, 2], type=pa.int64()),
+            "loss": pa.array([0.1, 0.2, 0.3], type=pa.float64()),
+        }
+    )
+    pq.write_table(bad_table, parquet_path)
+
+    with pytest.raises(sqlite3.IntegrityError):
+        SQLiteStorage._import_parquet_json_table(
+            parquet_path,
+            db_path,
+            project,
+            "metrics",
+            json_col="metrics",
+            structural_cols=structural_cols,
+            columns=columns,
+            batch_size=2,
+        )
+
+    preserved_logs = SQLiteStorage.get_logs(project, run="run1")
+    assert [row["step"] for row in preserved_logs] == [0, 1, 2, 3, 4]
+    assert SQLiteStorage.get_logs(project, run="run2") == []
