@@ -90,6 +90,8 @@
   let runs = $state([]);
   let selectedRuns = $state([]);
   let smoothing = $state(10);
+  let removeOutliers = $state(false);
+  let outlierSigma = $state(2);
   let panelsPerRow = $state(AUTO_PANELS_PER_ROW);
   let mediaPerRow = $state(AUTO_PANELS_PER_ROW);
   let xAxis = $state("step");
@@ -645,6 +647,8 @@
       {runConfigs}
       bind:selectedRuns
       bind:smoothing
+      bind:removeOutliers
+      bind:outlierSigma
       bind:panelsPerRow
       bind:mediaPerRow
       bind:xAxis
@@ -698,6 +702,8 @@
           allRuns={runs}
           {runConfigs}
           {smoothing}
+          {removeOutliers}
+          {outlierSigma}
           {panelsPerRow}
           {xAxis}
           {logScaleX}
@@ -722,6 +728,8 @@
           allRuns={runs}
           {runConfigs}
           {smoothing}
+          {removeOutliers}
+          {outlierSigma}
           {panelsPerRow}
           {showComparer}
           {showHeaders}

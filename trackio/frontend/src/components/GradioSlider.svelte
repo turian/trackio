@@ -38,6 +38,7 @@
     <span class="bound">{min}</span>
     <input
       type="range"
+      aria-label={label}
       bind:value
       bind:this={rangeInput}
       {min}

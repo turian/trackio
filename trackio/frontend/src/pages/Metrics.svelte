@@ -36,6 +36,8 @@
     allRuns = [],
     runConfigs = {},
     smoothing = 10,
+    removeOutliers = false,
+    outlierSigma = 2,
     panelsPerRow = AUTO_PANELS_PER_ROW,
     xAxis = "step",
     logScaleX = false,
@@ -85,7 +87,13 @@
   );
 
   function getPlotResult(metric) {
-    return computeMetricPlotData(masterData, xColumn, metric, xLim);
+    // On main, processRunData pre-transforms Y values into log10(y) when
+    // logScaleY is enabled, so computeMetricPlotData operates directly in
+    // log10 space without re-logging values.
+    return computeMetricPlotData(masterData, xColumn, metric, xLim, {
+      removeOutliers,
+      outlierSigma,
+    });
   }
 
   let autoLayout = $derived(isAutoPanels(panelsPerRow));
