@@ -47,6 +47,7 @@ from trackio.frontend_config import (
 )
 from trackio.lean_export import write_lean_export
 from trackio.markdown import Markdown
+from trackio.merge import MergeProgress, merge_databases
 from trackio.provenance import verify_project_code
 from trackio.registry_storage import parse_collection_target
 from trackio.remote_client import RemoteClient
@@ -444,6 +445,36 @@ def _handle_verify(args):
             )
     if not all(row["ok"] for row in rows):
         sys.exit(1)
+
+
+def _print_merge_progress(progress: MergeProgress) -> None:
+    print(
+        f"[merge] {progress.phase} ({progress.detail}): "
+        f"{progress.completed}/{progress.total} ({progress.rate_per_second:.1f}/s)",
+        file=sys.stderr,
+    )
+
+
+def _handle_merge(args):
+    progress_callback = None if (args.quiet or args.json) else _print_merge_progress
+    try:
+        summary = merge_databases(
+            args.target, args.sources, progress_callback=progress_callback
+        )
+    except (FileNotFoundError, ValueError, OSError) as e:
+        error_exit(str(e))
+    if args.json:
+        print(format_json(summary.to_dict()))
+        return
+    print(
+        f"Merged {summary.source_count} source(s) into {summary.target_db_path}: "
+        f"configs=+{summary.configs_added}/skip={summary.configs_skipped}, "
+        f"metrics=+{summary.metrics_added}/skip={summary.metrics_skipped}, "
+        f"system_metrics=+{summary.system_metrics_added}/skip={summary.system_metrics_skipped}, "
+        f"traces=+{summary.traces_added}/skip={summary.traces_skipped}, "
+        f"alerts=+{summary.alerts_added}/skip={summary.alerts_skipped}, "
+        f"media={summary.media_files_copied}"
+    )
 
 
 def _handle_export(args):
@@ -1522,6 +1553,33 @@ def main():
     )
     verify_parser.add_argument(
         "--json", action="store_true", help="Output in JSON format"
+    )
+
+    merge_parser = subparsers.add_parser(
+        "merge",
+        help="Idempotently merge Trackio SQLite database files and sibling media/ trees",
+    )
+    merge_parser.add_argument(
+        "target",
+        type=Path,
+        help="Destination Trackio SQLite database path",
+    )
+    merge_parser.add_argument(
+        "sources",
+        type=Path,
+        nargs="+",
+        metavar="source",
+        help="One or more source Trackio SQLite database paths",
+    )
+    merge_parser.add_argument(
+        "--json",
+        action="store_true",
+        help="Output merge counts in JSON format",
+    )
+    merge_parser.add_argument(
+        "--quiet",
+        action="store_true",
+        help="Suppress merge progress lines on stderr",
     )
 
     export_parser = subparsers.add_parser(
@@ -2609,6 +2667,8 @@ def main():
                 print("\n".join(output))
     elif args.command == "verify":
         _handle_verify(args)
+    elif args.command == "merge":
+        _handle_merge(args)
     elif args.command == "export":
         _handle_export(args)
     elif args.command == "query":

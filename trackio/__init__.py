@@ -50,6 +50,7 @@ from trackio.media import (
     TrackioVideo,
     get_project_media_path,
 )
+from trackio.merge import MergeProgress, MergeSummary, merge_databases
 from trackio.references import (
     ReferenceHandler,
     ResolvedReference,
@@ -96,6 +97,9 @@ __all__ = [
     "delete_project",
     "import_csv",
     "import_tf_events",
+    "merge_databases",
+    "MergeSummary",
+    "MergeProgress",
     "save",
     "Artifact",
     "ArtifactTTL",
