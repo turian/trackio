@@ -17,7 +17,7 @@ vi.mock("../lib/object3dViewer.js", () => ({
 }));
 
 const LONG_RUN =
-  "short-run-mmaudio_latent-rope-conformer-8x576-12h-ffn1024-k15-do0-gn1-100k-v2";
+  "demo-baseline-transformer-large-lr3e-4-warmup2000-batch512-seed1234-final-v2";
 
 let component;
 let target;
