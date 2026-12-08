@@ -337,7 +337,7 @@
 
 <svelte:window onkeydown={handleKeydown} />
 
-{#snippet meta(item, extraClass = "", trailingText = "")}
+{#snippet meta(item, extraClass = "", trailing = null)}
   <div
     class={extraClass ? `meta ${extraClass}` : "meta"}
     title={item.step != null ? `${item._run} — Step ${item.step}` : item._run}
@@ -348,9 +348,7 @@
       <span class="meta-sep" aria-hidden="true">·</span>
     {/if}
     <span class="meta-text">{item._run}</span>
-    {#if trailingText}
-      <span class="image-modal-count">{trailingText}</span>
-    {/if}
+    {@render trailing?.()}
   </div>
 {/snippet}
 
@@ -746,13 +744,12 @@
         {#if selectedImage.caption}
           <div class="image-modal-caption">{selectedImage.caption}</div>
         {/if}
-        {@render meta(
-          selectedImage,
-          "image-modal-meta",
-          selectedImageIndex !== null && selectedImageList.length > 1
-            ? `${selectedImageIndex + 1} / ${selectedImageList.length}`
-            : "",
-        )}
+        {#snippet imageModalCount()}
+          {#if selectedImageIndex !== null && selectedImageList.length > 1}
+            <span class="image-modal-count">{selectedImageIndex + 1} / {selectedImageList.length}</span>
+          {/if}
+        {/snippet}
+        {@render meta(selectedImage, "image-modal-meta", imageModalCount)}
       </div>
     </div>
   </div>

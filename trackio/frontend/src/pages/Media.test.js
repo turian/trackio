@@ -48,6 +48,10 @@ describe("media step metadata ordering", () => {
           _type: "trackio.audio",
           file_path: "clip_1500.wav",
         },
+        "spec/grid": {
+          _type: "trackio.image",
+          file_path: "grid_1500.png",
+        },
       },
     ]);
 
@@ -62,12 +66,11 @@ describe("media step metadata ordering", () => {
     });
 
     await vi.waitFor(() => {
-      expect(target.querySelectorAll(".gallery-item .meta")).toHaveLength(3);
+      expect(target.querySelectorAll(".gallery-item .meta")).toHaveLength(4);
     });
 
     const audioMetas = [...target.querySelectorAll(".audio-gallery-item .meta")];
     expect(audioMetas).toHaveLength(2);
-    // Default sort order is newest first (Step 1500 then Step 0).
     for (const [idx, expectedStep] of [1500, 0].entries()) {
       const meta = audioMetas[idx];
       const stepEl = meta.querySelector(".meta-step");
@@ -76,12 +79,10 @@ describe("media step metadata ordering", () => {
       expect(runEl).not.toBeNull();
       expect(stepEl.textContent).toBe(`Step ${expectedStep}`);
       expect(runEl.textContent).toBe(LONG_RUN);
-      // Step node must precede run-name node in DOM order so truncation of run name never hides Step.
       expect(stepEl.compareDocumentPosition(runEl) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
       expect(meta.getAttribute("title")).toBe(`${LONG_RUN} — Step ${expectedStep}`);
     }
 
-    // Open image preview modal and check modal metadata too.
     const imageBtn = target.querySelector(".image-frame");
     expect(imageBtn).not.toBeNull();
     imageBtn.click();
@@ -91,10 +92,13 @@ describe("media step metadata ordering", () => {
     expect(modalMeta).not.toBeNull();
     const modalStep = modalMeta.querySelector(".meta-step");
     const modalRun = modalMeta.querySelector(".meta-text");
-    expect(modalStep.textContent).toBe("Step 0");
+    const modalCount = modalMeta.querySelector(".image-modal-count");
+    expect(modalStep.textContent).toBe("Step 1500");
     expect(modalRun.textContent).toBe(LONG_RUN);
+    expect(modalCount.textContent).toBe("1 / 2");
     expect(modalStep.compareDocumentPosition(modalRun) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
-    expect(modalMeta.getAttribute("title")).toBe(`${LONG_RUN} — Step 0`);
+    expect(modalRun.compareDocumentPosition(modalCount) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    expect(modalMeta.getAttribute("title")).toBe(`${LONG_RUN} — Step 1500`);
   });
 
   it("omits Step and separator when step is null and renders run-only title", async () => {
