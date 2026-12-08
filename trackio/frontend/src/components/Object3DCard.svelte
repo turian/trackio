@@ -59,10 +59,17 @@
         ? ` · ${pointSummary()}`
         : ""}
     </div>
-    {#if item._run !== undefined}
-      <div class="object-meta">
+    {#if item._run}
+      <div
+        class="object-meta"
+        title={item.step != null ? `${item._run} — Step ${item.step}` : item._run}
+      >
         <span class="run-dot" style:background={color}></span>
-        <span class="meta-text">{item._run}, Step: {item.step}</span>
+        {#if item.step != null}
+          <span class="meta-step">Step {item.step}</span>
+          <span class="meta-sep" aria-hidden="true">·</span>
+        {/if}
+        <span class="meta-text">{item._run}</span>
       </div>
     {/if}
   </div>
@@ -132,7 +139,8 @@
   .object-meta {
     display: flex;
     align-items: center;
-    gap: 3px;
+    gap: 4px;
+    min-width: 0;
     font-size: var(--text-xs, 11px);
     color: var(--body-text-color-subdued, #9ca3af);
     font-variant-numeric: tabular-nums;
@@ -144,7 +152,17 @@
     border-radius: 50%;
     margin: 0 2px;
   }
+  .meta-step {
+    flex-shrink: 0;
+    white-space: nowrap;
+    font-weight: 500;
+    color: var(--body-text-color, #1f2937);
+  }
+  .meta-sep {
+    flex-shrink: 0;
+  }
   .meta-text {
+    min-width: 0;
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;

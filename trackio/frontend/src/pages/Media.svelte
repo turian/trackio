@@ -337,6 +337,21 @@
 
 <svelte:window onkeydown={handleKeydown} />
 
+{#snippet meta(item, extraClass = "", trailing = null)}
+  <div
+    class={extraClass ? `meta ${extraClass}` : "meta"}
+    title={item.step != null ? `${item._run} — Step ${item.step}` : item._run}
+  >
+    <span class="run-dot" style:background={runColor(item)}></span>
+    {#if item.step != null}
+      <span class="meta-step">Step {item.step}</span>
+      <span class="meta-sep" aria-hidden="true">·</span>
+    {/if}
+    <span class="meta-text">{item._run}</span>
+    {@render trailing?.()}
+  </div>
+{/snippet}
+
 <div class="media-page">
   {#if loading}
     <LoadingTrackio />
@@ -357,12 +372,6 @@
       {/if}
     </div>
   {:else}
-    {#snippet meta(item)}
-      <div class="meta">
-        <span class="run-dot" style:background={runColor(item)}></span>
-        <span class="meta-text">{item._run}, Step: {item.step}</span>
-      </div>
-    {/snippet}
     {#snippet expandButton(onclick, label)}
       <button type="button" class="expand-button" {onclick} title={label} aria-label={label}>
         <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
@@ -735,13 +744,12 @@
         {#if selectedImage.caption}
           <div class="image-modal-caption">{selectedImage.caption}</div>
         {/if}
-        <div class="meta image-modal-meta">
-          <span class="run-dot" style:background={runColor(selectedImage)}></span>
-          <span class="meta-text">{selectedImage._run}, Step: {selectedImage.step}</span>
+        {#snippet imageModalCount()}
           {#if selectedImageIndex !== null && selectedImageList.length > 1}
             <span class="image-modal-count">{selectedImageIndex + 1} / {selectedImageList.length}</span>
           {/if}
-        </div>
+        {/snippet}
+        {@render meta(selectedImage, "image-modal-meta", imageModalCount)}
       </div>
     </div>
   </div>
@@ -826,7 +834,8 @@
   .meta {
     display: flex;
     align-items: center;
-    gap: 3px;
+    gap: 4px;
+    min-width: 0;
     font-size: var(--text-xs, 11px);
     color: var(--body-text-color-subdued, #9ca3af);
     font-variant-numeric: tabular-nums;
@@ -838,7 +847,17 @@
     flex-shrink: 0;
     margin: 0 2px;
   }
+  .meta-step {
+    flex-shrink: 0;
+    white-space: nowrap;
+    font-weight: 500;
+    color: var(--body-text-color, #1f2937);
+  }
+  .meta-sep {
+    flex-shrink: 0;
+  }
   .meta-text {
+    min-width: 0;
     white-space: nowrap;
     overflow: hidden;
     text-overflow: ellipsis;
@@ -1161,6 +1180,8 @@
     justify-content: center;
   }
   .image-modal-count {
+    flex-shrink: 0;
+    white-space: nowrap;
     margin-left: 8px;
   }
   .table-section {
