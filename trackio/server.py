@@ -457,6 +457,10 @@ _OAUTH_WRITE_CACHE_TTL = 300
 _ORG_ROLES_WITH_WRITE_ACCESS = frozenset({"write", "admin"})
 
 
+class OAuthSignInInvalidError(PermissionError):
+    pass
+
+
 def check_oauth_token_has_write_access(oauth_token: str | None) -> None:
     if not on_spaces():
         return
@@ -474,7 +478,15 @@ def check_oauth_token_has_write_access(oauth_token: str | None) -> None:
                     "Expected the oauth token to be the user owner of the space, or be a member of the org owner of the space"
                 )
             return
-    who = HfApi.whoami(oauth_token, cache=True)
+    try:
+        who = HfApi.whoami(oauth_token, cache=True)
+    except hf.errors.HfHubHTTPError as e:
+        status_code = e.response.status_code if e.response is not None else None
+        if status_code not in (401, 403):
+            raise
+        raise OAuthSignInInvalidError(
+            "Expected a valid Hugging Face sign-in. Sign in with Hugging Face again."
+        ) from e
     user_name = who["name"]
     owner_name = os.getenv("SPACE_AUTHOR_NAME")
     if user_name == owner_name:
@@ -536,6 +548,42 @@ def assert_can_write_metrics(request: Request, hf_token: str | None) -> None:
         )
 
 
+def _resolve_space_write_auth(
+    request: Request,
+) -> tuple[bool, str, PermissionError | None]:
+    first_insufficient: tuple[str, PermissionError] | None = None
+
+    bearer_token = _authorization_bearer_token(request)
+    if bearer_token is not None:
+        try:
+            check_hf_token_has_write_access(bearer_token)
+            return True, "bearer", None
+        except PermissionError as e:
+            first_insufficient = ("bearer_insufficient", e)
+
+    oauth_token = _hf_access_token(request)
+    if oauth_token is not None:
+        try:
+            check_oauth_token_has_write_access(oauth_token)
+            return True, "oauth", None
+        except PermissionError as e:
+            if first_insufficient is None:
+                auth = (
+                    "oauth_invalid"
+                    if isinstance(e, OAuthSignInInvalidError)
+                    else "oauth_insufficient"
+                )
+                first_insufficient = (auth, e)
+
+    if check_write_access(request, write_token):
+        return True, "write_token", None
+
+    if first_insufficient is not None:
+        auth, err = first_insufficient
+        return False, auth, err
+    return False, "none", None
+
+
 def assert_can_stage_upload(request: Request) -> None:
     if not on_spaces():
         if check_write_access(request, write_token):
@@ -546,27 +594,16 @@ def assert_can_stage_upload(request: Request) -> None:
             "or send header X-Trackio-Write-Token."
         )
 
-    bearer_token = _authorization_bearer_token(request)
-    if bearer_token is not None:
-        try:
-            check_hf_token_has_write_access(bearer_token)
-        except PermissionError as e:
-            raise TrackioAPIError(str(e)) from e
+    allowed, _, err = _resolve_space_write_auth(request)
+    if allowed:
         return
-
-    oauth_token = _hf_access_token(request)
-    if oauth_token is not None:
-        try:
-            check_oauth_token_has_write_access(oauth_token)
-        except PermissionError as e:
-            raise TrackioAPIError(str(e)) from e
-        return
-
-    if check_write_access(request, write_token):
-        return
+    if err is not None:
+        raise TrackioAPIError(str(err)) from err
 
     raise TrackioAPIError(
-        "Sign in with Hugging Face to upload files, or use a link that includes the write_token query parameter."
+        "Sign in with Hugging Face to upload files, send an Authorization: Bearer header "
+        "with a Hugging Face token that has write access to this Space, "
+        "or use a link that includes the write_token query parameter."
     )
 
 
@@ -578,18 +615,16 @@ def assert_can_mutate_runs(request: Request) -> None:
             "A write_token is required to delete or rename runs. "
             "Open the dashboard using the link that includes the write_token query parameter."
         )
-    hf_tok = _hf_access_token(request)
-    if hf_tok is not None:
-        try:
-            check_oauth_token_has_write_access(hf_tok)
-        except PermissionError as e:
-            raise TrackioAPIError(str(e)) from e
+    allowed, _, err = _resolve_space_write_auth(request)
+    if allowed:
         return
-    if check_write_access(request, write_token):
-        return
+    if err is not None:
+        raise TrackioAPIError(str(err)) from err
     raise TrackioAPIError(
-        "Sign in with Hugging Face to delete or rename runs. You need write access to this Space, "
-        "or open the dashboard using a link that includes the write_token query parameter."
+        "To delete or rename runs, sign in with Hugging Face as a user with write access "
+        "to this Space, send an Authorization: Bearer header with a Hugging Face token "
+        "that has write access to this Space, or open the dashboard using a link that "
+        "includes the write_token query parameter."
     )
 
 
@@ -598,16 +633,8 @@ def get_run_mutation_status(request: Request) -> dict[str, Any]:
         if check_write_access(request, write_token):
             return {"spaces": False, "allowed": True, "auth": "local"}
         return {"spaces": False, "allowed": False, "auth": "none"}
-    hf_tok = _hf_access_token(request)
-    if hf_tok is not None:
-        try:
-            check_oauth_token_has_write_access(hf_tok)
-            return {"spaces": True, "allowed": True, "auth": "oauth"}
-        except PermissionError:
-            return {"spaces": True, "allowed": False, "auth": "oauth_insufficient"}
-    if check_write_access(request, write_token):
-        return {"spaces": True, "allowed": True, "auth": "write_token"}
-    return {"spaces": True, "allowed": False, "auth": "none"}
+    allowed, auth, _ = _resolve_space_write_auth(request)
+    return {"spaces": True, "allowed": allowed, "auth": auth}
 
 
 def upload_db_to_space(
