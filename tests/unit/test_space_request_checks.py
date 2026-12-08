@@ -440,7 +440,7 @@ def test_expired_oauth_cookie_is_rejected_without_server_error(
     assert status.json()["data"] == {
         "spaces": True,
         "allowed": False,
-        "auth": "oauth_insufficient",
+        "auth": "oauth_invalid",
     }
 
     deleted = space_client.post(

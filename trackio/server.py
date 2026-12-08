@@ -457,6 +457,10 @@ _OAUTH_WRITE_CACHE_TTL = 300
 _ORG_ROLES_WITH_WRITE_ACCESS = frozenset({"write", "admin"})
 
 
+class OAuthSignInInvalidError(PermissionError):
+    pass
+
+
 def check_oauth_token_has_write_access(oauth_token: str | None) -> None:
     if not on_spaces():
         return
@@ -480,7 +484,7 @@ def check_oauth_token_has_write_access(oauth_token: str | None) -> None:
         status_code = e.response.status_code if e.response is not None else None
         if status_code not in (401, 403):
             raise
-        raise PermissionError(
+        raise OAuthSignInInvalidError(
             "Expected a valid Hugging Face sign-in. Sign in with Hugging Face again."
         ) from e
     user_name = who["name"]
@@ -564,7 +568,12 @@ def _resolve_space_write_auth(
             return True, "oauth", None
         except PermissionError as e:
             if first_insufficient is None:
-                first_insufficient = ("oauth_insufficient", e)
+                auth = (
+                    "oauth_invalid"
+                    if isinstance(e, OAuthSignInInvalidError)
+                    else "oauth_insufficient"
+                )
+                first_insufficient = (auth, e)
 
     if check_write_access(request, write_token):
         return True, "write_token", None
