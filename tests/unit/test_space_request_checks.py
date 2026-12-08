@@ -1,3 +1,5 @@
+import httpx2
+import huggingface_hub as hf
 import pytest
 from starlette.testclient import TestClient
 
@@ -252,9 +254,7 @@ def test_insufficient_bearer_falls_back_to_oauth_and_write_token_on_spaces(
 
     oauth_seen = []
     monkeypatch.setattr(server, "check_hf_token_has_write_access", deny_bearer)
-    monkeypatch.setattr(
-        server, "check_oauth_token_has_write_access", oauth_seen.append
-    )
+    monkeypatch.setattr(server, "check_oauth_token_has_write_access", oauth_seen.append)
 
     cookie_headers = {
         "Authorization": "Bearer hf_read",
@@ -417,3 +417,56 @@ def test_anonymous_run_mutation_error_mentions_bearer_header(space_client):
     )
     assert response.status_code == 400
     assert "Authorization: Bearer" in response.json()["error"]
+
+
+def _raise_hub_status(status_code):
+    def whoami(*args, **kwargs):
+        request = httpx2.Request("GET", "https://huggingface.co/api/whoami-v2")
+        response = httpx2.Response(status_code, request=request)
+        raise hf.errors.HfHubHTTPError("Hub error", response=response)
+
+    return whoami
+
+
+def test_expired_oauth_cookie_is_rejected_without_server_error(
+    space_client, monkeypatch
+):
+    SQLiteStorage.bulk_log("proj", "victim", [{"loss": 1.0}], steps=[0])
+    monkeypatch.setattr(server.HfApi, "whoami", _raise_hub_status(401))
+    headers = {"Cookie": "trackio_hf_access_token=expired"}
+
+    status = space_client.post("/api/get_run_mutation_status", json={}, headers=headers)
+    assert status.status_code == 200
+    assert status.json()["data"] == {
+        "spaces": True,
+        "allowed": False,
+        "auth": "oauth_insufficient",
+    }
+
+    deleted = space_client.post(
+        "/api/delete_run", json={"project": "proj", "run": "victim"}, headers=headers
+    )
+    assert deleted.status_code == 400
+    assert "Sign in with Hugging Face again" in deleted.json()["error"]
+    assert SQLiteStorage.get_runs("proj") == ["victim"]
+
+    with_write_token = space_client.post(
+        "/api/delete_run",
+        json={"project": "proj", "run": "victim"},
+        headers={**headers, "X-Trackio-Write-Token": server.write_token},
+    )
+    assert with_write_token.status_code == 200
+    assert SQLiteStorage.get_runs("proj") == []
+
+
+def test_hub_outage_during_oauth_check_does_not_allow_delete(space_client, monkeypatch):
+    SQLiteStorage.bulk_log("proj", "victim", [{"loss": 1.0}], steps=[0])
+    monkeypatch.setattr(server.HfApi, "whoami", _raise_hub_status(503))
+
+    deleted = space_client.post(
+        "/api/delete_run",
+        json={"project": "proj", "run": "victim"},
+        headers={"Cookie": "trackio_hf_access_token=owner"},
+    )
+    assert deleted.status_code == 500
+    assert SQLiteStorage.get_runs("proj") == ["victim"]

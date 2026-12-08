@@ -474,7 +474,15 @@ def check_oauth_token_has_write_access(oauth_token: str | None) -> None:
                     "Expected the oauth token to be the user owner of the space, or be a member of the org owner of the space"
                 )
             return
-    who = HfApi.whoami(oauth_token, cache=True)
+    try:
+        who = HfApi.whoami(oauth_token, cache=True)
+    except hf.errors.HfHubHTTPError as e:
+        status_code = e.response.status_code if e.response is not None else None
+        if status_code not in (401, 403):
+            raise
+        raise PermissionError(
+            "Expected a valid Hugging Face sign-in. Sign in with Hugging Face again."
+        ) from e
     user_name = who["name"]
     owner_name = os.getenv("SPACE_AUTHOR_NAME")
     if user_name == owner_name:
@@ -604,9 +612,10 @@ def assert_can_mutate_runs(request: Request) -> None:
     if err is not None:
         raise TrackioAPIError(str(err)) from err
     raise TrackioAPIError(
-        "Sign in with Hugging Face to delete or rename runs. You need write access to this Space, "
-        "an Authorization: Bearer header with a Hugging Face token that has write access to this Space, "
-        "or open the dashboard using a link that includes the write_token query parameter."
+        "To delete or rename runs, sign in with Hugging Face as a user with write access "
+        "to this Space, send an Authorization: Bearer header with a Hugging Face token "
+        "that has write access to this Space, or open the dashboard using a link that "
+        "includes the write_token query parameter."
     )
 
 
